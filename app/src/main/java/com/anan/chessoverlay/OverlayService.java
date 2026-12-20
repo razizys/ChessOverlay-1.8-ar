@@ -378,7 +378,7 @@ public class OverlayService extends Service {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = Ui.makeText(this, "Chess Overlay 3.1", Ui.TEXT_PRIMARY, 12.5f, true);
+        TextView title = Ui.makeText(this, "Chess Overlay 3.2", Ui.TEXT_PRIMARY, 12.5f, true);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         header.addView(title, titleLp);
 
@@ -801,13 +801,72 @@ public class OverlayService extends Service {
                 panelBoardView.invalidate();
                 statusTextView.setText("Terbaca: " + detectedMove + " \u2022 " + game.statusSummary());
                 analyzeCurrentPosition();
-            } else if (!lastBestMove.isEmpty() && currentMode == OverlayMode.AR_PLAYING
+            }
+            // Verifikasi jenis bidak SETIAP frame, bukan hanya saat langkah
+            // tidak terbaca: panel bisa cocok pola terisi/kosongnya tetapi
+            // salah jenis bidak (mis. ratu karangan). Kalau bacaan stabil
+            // 2 frame dan beda dari panel, panel dipaksa sama dengan papan.
+            {
+                char[] verified = scanner.classifyBoard(det.cellSignature, det.cellPatches, bottomWhite);
+                if (verified != null) {
+                    String vFen = BoardScanner.boardToFen(verified, game.getSideToMove());
+                    String vBoard = vFen.substring(0, vFen.indexOf(' '));
+                    String gBoard = game.toFen().substring(0, game.toFen().indexOf(' '));
+                    if (!vBoard.equals(gBoard)) {
+                        if (vBoard.equals(pendingClassifiedFen)) {
+                            if (++classifiedStableCount >= 2) {
+                                if (adoptClassifiedBoard(verified)) {
+                                    statusTextView.setText("Panel diluruskan ke papan asli. "
+                                            + game.statusSummary());
+                                    analyzeCurrentPosition();
+                                }
+                                pendingClassifiedFen = null;
+                                classifiedStableCount = 0;
+                            }
+                        } else {
+                            pendingClassifiedFen = vBoard;
+                            classifiedStableCount = 1;
+                        }
+                    } else {
+                        pendingClassifiedFen = null;
+                        classifiedStableCount = 0;
+                    }
+                }
+            }
+            if (!lastBestMove.isEmpty() && currentMode == OverlayMode.AR_PLAYING
                     && isValidSuggestedMove(lastBestMove)) {
                 arHintView.updateHint(lastCorners, lastBestMove, !panelBoardView.isFlipped());
             }
         } finally {
             bmp.recycle();
         }
+    }
+
+    /**
+     * Adopsi posisi hasil bacaan jenis bidak. Giliran disimpulkan dari skak:
+     * raja yang sedang diskak adalah pihak yang harus jalan; selain itu
+     * giliran panel dipertahankan. Posisi kedua raja diskak ditolak.
+     */
+    private boolean adoptClassifiedBoard(char[] classified) {
+        String boardPart = BoardScanner.boardToFen(classified, 'w');
+        boardPart = boardPart.substring(0, boardPart.indexOf(' '));
+        char turn = game.getSideToMove();
+        try {
+            ChessGame probe = game.copy();
+            probe.loadFen(boardPart + " w - - 0 1");
+            boolean whiteCheck = probe.isKingInCheck('w');
+            boolean blackCheck = probe.isKingInCheck('b');
+            if (whiteCheck && blackCheck) return false;
+            if (whiteCheck) turn = 'w';
+            else if (blackCheck) turn = 'b';
+            game.loadFen(boardPart + " " + turn + " - - 0 1");
+        } catch (Exception e) {
+            return false;
+        }
+        scanner.resetTracking();
+        lastAnalyzedFen = "";
+        panelBoardView.invalidate();
+        return true;
     }
 
     private void refreshSync() {
