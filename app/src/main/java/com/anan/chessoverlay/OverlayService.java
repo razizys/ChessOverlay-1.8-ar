@@ -120,8 +120,9 @@ public class OverlayService extends Service {
     private String lastBestMove = "";
 
     // Bug #1 fix: track the epoch when lastBestMove was set to detect stale advice
-    private volatile int adviceEpoch = 0;
     private volatile int currentAnalyzeEpoch = 0;
+    private String lastAnalyzedFen = "";
+    private String lastEvalShown = "";
 
     private final Runnable scanLoopRunnable = new Runnable() {
         @Override
@@ -166,10 +167,11 @@ public class OverlayService extends Service {
 
             @Override
             public void onEval(String evalText, String bestMoveUci, int depth) {
-                if (evalTextView != null) {
+                if (evalTextView != null && !evalText.equals(lastEvalShown)) {
+                    lastEvalShown = evalText;
                     evalTextView.setText(evalText);
                 }
-                if (bestMoveUci != null && !bestMoveUci.isEmpty()
+                if (bestMoveUci != null && !bestMoveUci.isEmpty() && !bestMoveUci.equals(lastBestMove)
                         && isLegalMove(bestMoveUci) && isOwnPieceAtSource(bestMoveUci)) {
                     lastBestMove = bestMoveUci;
                     if (panelBoardView != null) panelBoardView.setBestMove(bestMoveUci);
@@ -381,7 +383,7 @@ public class OverlayService extends Service {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = Ui.makeText(this, "Chess Overlay 2.8", Ui.TEXT_PRIMARY, 12.5f, true);
+        TextView title = Ui.makeText(this, "Chess Overlay 2.9", Ui.TEXT_PRIMARY, 12.5f, true);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         header.addView(title, titleLp);
 
@@ -751,6 +753,12 @@ public class OverlayService extends Service {
             }
             arHintView.updateBoardCorners(lastCorners);
 
+            // Panel yang terbuka menutupi separuh papan: scanner akan membaca
+            // panelnya sendiri dan mengarang langkah/bidak. Pelacakan hanya
+            // jalan saat panel hilang (AR_PLAYING); saat panel terbuka cukup
+            // deteksi papan untuk auto-lock.
+            if (currentMode != OverlayMode.AR_PLAYING) return;
+
             boolean bottomWhite = !panelBoardView.isFlipped();
             String detectedMove = scanner.detectConfirmedMove(det.cellSignature, game, bottomWhite);
             if (detectedMove == null && scanner.matchesGame(det.cellSignature, game, bottomWhite)) {
@@ -791,10 +799,7 @@ public class OverlayService extends Service {
                 statusTextView.setText("Terbaca: " + detectedMove + " \u2022 " + game.statusSummary());
                 analyzeCurrentPosition();
             } else if (!lastBestMove.isEmpty() && currentMode == OverlayMode.AR_PLAYING) {
-                // Only show hint if advice is from current epoch
-                if (adviceEpoch == currentAnalyzeEpoch) {
-                    arHintView.updateHint(lastCorners, lastBestMove, !panelBoardView.isFlipped());
-                }
+                arHintView.updateHint(lastCorners, lastBestMove, !panelBoardView.isFlipped());
             }
         } finally {
             bmp.recycle();
@@ -872,7 +877,9 @@ public class OverlayService extends Service {
      * from previous positions can appear.
      */
     private void analyzeCurrentPosition() {
-        // Bug #1: Clear stale advice FIRST, bump epoch BEFORE engine callbacks can fire
+        String fen = game.toFen();
+        if (fen.equals(lastAnalyzedFen)) return; // posisi sama: jangan kedipkan pill/panah
+        lastAnalyzedFen = fen;
         currentAnalyzeEpoch++;
         lastBestMove = "";
         lastAdvice = null;
@@ -881,7 +888,7 @@ public class OverlayService extends Service {
         syncBoardState();
         refreshRenderer();
         if (engine != null) {
-            engine.analyzeFen(game.toFen(), game.getSideToMove(), ENGINE_DEPTH);
+            engine.analyzeFen(fen, game.getSideToMove(), ENGINE_DEPTH);
         }
     }
 

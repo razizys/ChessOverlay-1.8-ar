@@ -844,17 +844,7 @@ public class BoardScanner {
     /** Petak terisi jika deviasi luminansi tinggi, indeks rank*8+file. */
     private static boolean[] occupancyOf(float[] sig, boolean bottomIsWhite) {
         boolean[] occ = new boolean[64];
-        // Use adaptive threshold: compute median of standard deviations
-        float[] stds = new float[64];
-        for (int i = 0; i < 64; i++) {
-            stds[i] = sig[64 + i];
-        }
-        java.util.Arrays.sort(stds);
-        float medianStd = stds[32];
-        // Adaptive threshold: max of fixed 18f and 0.6x median
-        float threshold = Math.max(18f, medianStd * 0.6f);
-        // Clamp to reasonable range
-        threshold = Math.max(12f, Math.min(35f, threshold));
+        float threshold = 20f;
 
         for (int screenRow = 0; screenRow < 8; screenRow++) {
             for (int screenCol = 0; screenCol < 8; screenCol++) {
@@ -922,8 +912,10 @@ public class BoardScanner {
                 }
             }
         }
-        // Toleransi 3 petak salah baca (mis. tertutup chip/highlight).
-        return bestMismatch <= 3 ? bestMove : null;
+        // Toleransi 1 petak salah baca, hanya untuk jalur 1 langkah.
+        // Jalur lebih dalam harus cocok persis, kalau tidak gampang
+        // mengarang langkah yang tidak pernah dimainkan.
+        return (bestMismatch <= 1 && bestDepth == 1) ? bestMove : null;
     }
 
     private static float meanDiff(float[] a, float[] b) {
