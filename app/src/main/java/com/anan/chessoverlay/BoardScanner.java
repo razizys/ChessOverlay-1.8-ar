@@ -450,23 +450,78 @@ public class BoardScanner {
     // ---- Pengenalan jenis bidak ala template matching (seperti Chess-OpenCV-Cheat) ----
     // Template tiap jenis+warna bidak dipelajari otomatis dari posisi yang
     // sudah diketahui panel (mis. posisi awal), lalu tiap frame setiap petak
-    // terisi diklasifikasikan ke jenis bidak terdekat. Template tersimpan
+    // terisi diklasifikasikan ke jenis bidak terdekat. Ada beberapa set
+    // template sekaligus (satu per tema/aplikasi papan, mis. tema kayu
+    // aplikasi pertama dan tema kayu glossy aplikasi kedua), tersimpan
     // persisten, jadi scan bisa mulai di tengah partai pada tema yang sama.
-    private final java.util.Map<Character, float[]> pieceTemplates = new java.util.HashMap<>();
-    private int templateLearnCount = 0;
+    private final java.util.List<java.util.Map<Character, float[]>> templateSets =
+            new java.util.ArrayList<>();
 
     public boolean hasAllPieceTemplates() {
-        return pieceTemplates.size() >= 12;
+        for (java.util.Map<Character, float[]> set : templateSets) {
+            if (set.size() >= 12) return true;
+        }
+        return false;
     }
 
     public int templateCount() {
-        return pieceTemplates.size();
+        int max = 0;
+        for (java.util.Map<Character, float[]> set : templateSets) {
+            max = Math.max(max, set.size());
+        }
+        return max;
     }
 
-    /** Pelajari/perbarui template dari frame yang posisinya sama dengan panel. */
+    /** Rata-rata jarak patch bidak yang diketahui ke template sebuah set. */
+    private double knownBoardDistance(java.util.Map<Character, float[]> set,
+                                      float[][] patches, ChessGame game, boolean bottomIsWhite) {
+        double total = 0;
+        int count = 0;
+        for (int screenRow = 0; screenRow < 8; screenRow++) {
+            for (int screenCol = 0; screenCol < 8; screenCol++) {
+                int file = bottomIsWhite ? screenCol : (7 - screenCol);
+                int rank = bottomIsWhite ? (7 - screenRow) : screenRow;
+                char piece = game.getPiece(file, rank);
+                if (piece == 0) continue;
+                float[] tpl = set.get(piece);
+                if (tpl == null) return Double.MAX_VALUE;
+                float[] patch = patches[screenRow * 8 + screenCol];
+                double d = 0;
+                for (int i = 0; i < patch.length; i++) {
+                    double diff = patch[i] - tpl[i];
+                    d += diff * diff;
+                }
+                total += d;
+                count++;
+            }
+        }
+        return count == 0 ? Double.MAX_VALUE : total / count;
+    }
+
+    /**
+     * Pelajari/perbarui template dari frame yang posisinya sama dengan panel.
+     * Set yang paling cocok dengan tema saat ini yang diperbarui; tema baru
+     * membuat set baru (maksimal 4 set, yang tertua diganti).
+     */
     public boolean learnTemplates(float[][] patches, ChessGame game, boolean bottomIsWhite) {
         if (patches == null) return false;
+        java.util.Map<Character, float[]> bestSet = null;
+        double bestDist = Double.MAX_VALUE;
+        for (java.util.Map<Character, float[]> set : templateSets) {
+            double d = knownBoardDistance(set, patches, game, bottomIsWhite);
+            if (d < bestDist) {
+                bestDist = d;
+                bestSet = set;
+            }
+        }
         boolean learnedNew = false;
+        // Jarak rata-rata patch sejenis pada tema sama jauh di bawah tema lain.
+        if (bestSet == null || bestDist > 90.0) {
+            bestSet = new java.util.HashMap<>();
+            templateSets.add(bestSet);
+            if (templateSets.size() > 4) templateSets.remove(0);
+            learnedNew = true;
+        }
         for (int screenRow = 0; screenRow < 8; screenRow++) {
             for (int screenCol = 0; screenCol < 8; screenCol++) {
                 int file = bottomIsWhite ? screenCol : (7 - screenCol);
@@ -474,9 +529,9 @@ public class BoardScanner {
                 char piece = game.getPiece(file, rank);
                 if (piece == 0) continue;
                 float[] patch = patches[screenRow * 8 + screenCol];
-                float[] tpl = pieceTemplates.get(piece);
+                float[] tpl = bestSet.get(piece);
                 if (tpl == null) {
-                    pieceTemplates.put(piece, patch.clone());
+                    bestSet.put(piece, patch.clone());
                     learnedNew = true;
                 } else {
                     for (int i = 0; i < tpl.length; i++) {
@@ -485,55 +540,67 @@ public class BoardScanner {
                 }
             }
         }
-        templateLearnCount++;
         return learnedNew;
     }
 
     /**
-     * Klasifikasikan seluruh papan: kembalikan char[64] (rank*8+file,
-     * 0 = kosong) atau null jika template belum lengkap / hasil tidak masuk akal.
+     * Klasifikasikan seluruh papan memakai set template tema yang paling
+     * cocok: char[64] (rank*8+file, 0 = kosong) atau null jika belum ada
+     * set lengkap / hasil tidak masuk akal.
      */
     public char[] classifyBoard(float[] sig, float[][] patches, boolean bottomIsWhite) {
         if (patches == null || !hasAllPieceTemplates()) return null;
         boolean[] occ = occupancyOf(sig, bottomIsWhite);
-        char[] board = new char[64];
-        int whiteKings = 0, blackKings = 0, whitePawns = 0, blackPawns = 0, total = 0;
-        for (int screenRow = 0; screenRow < 8; screenRow++) {
-            for (int screenCol = 0; screenCol < 8; screenCol++) {
-                int file = bottomIsWhite ? screenCol : (7 - screenCol);
-                int rank = bottomIsWhite ? (7 - screenRow) : screenRow;
-                int idx = rank * 8 + file;
-                if (!occ[idx]) {
-                    board[idx] = 0;
-                    continue;
-                }
-                float[] patch = patches[screenRow * 8 + screenCol];
-                char best = 0;
-                double bestDist = Double.MAX_VALUE;
-                for (java.util.Map.Entry<Character, float[]> e : pieceTemplates.entrySet()) {
-                    float[] tpl = e.getValue();
-                    double d = 0;
-                    for (int i = 0; i < patch.length; i++) {
-                        double diff = patch[i] - tpl[i];
-                        d += diff * diff;
+        char[] bestBoard = null;
+        double bestAvgDist = Double.MAX_VALUE;
+        for (java.util.Map<Character, float[]> set : templateSets) {
+            if (set.size() < 12) continue;
+            char[] board = new char[64];
+            int whiteKings = 0, blackKings = 0, whitePawns = 0, blackPawns = 0, total = 0;
+            double distSum = 0;
+            for (int screenRow = 0; screenRow < 8; screenRow++) {
+                for (int screenCol = 0; screenCol < 8; screenCol++) {
+                    int file = bottomIsWhite ? screenCol : (7 - screenCol);
+                    int rank = bottomIsWhite ? (7 - screenRow) : screenRow;
+                    int idx = rank * 8 + file;
+                    if (!occ[idx]) {
+                        board[idx] = 0;
+                        continue;
                     }
-                    if (d < bestDist) {
-                        bestDist = d;
-                        best = e.getKey();
+                    float[] patch = patches[screenRow * 8 + screenCol];
+                    char best = 0;
+                    double bestDist = Double.MAX_VALUE;
+                    for (java.util.Map.Entry<Character, float[]> e : set.entrySet()) {
+                        float[] tpl = e.getValue();
+                        double d = 0;
+                        for (int i = 0; i < patch.length; i++) {
+                            double diff = patch[i] - tpl[i];
+                            d += diff * diff;
+                        }
+                        if (d < bestDist) {
+                            bestDist = d;
+                            best = e.getKey();
+                        }
                     }
+                    board[idx] = best;
+                    distSum += bestDist;
+                    total++;
+                    if (best == 'K') whiteKings++;
+                    else if (best == 'k') blackKings++;
+                    else if (best == 'P') whitePawns++;
+                    else if (best == 'p') blackPawns++;
                 }
-                board[idx] = best;
-                total++;
-                if (best == 'K') whiteKings++;
-                else if (best == 'k') blackKings++;
-                else if (best == 'P') whitePawns++;
-                else if (best == 'p') blackPawns++;
+            }
+            if (whiteKings != 1 || blackKings != 1 || whitePawns > 8 || blackPawns > 8 || total > 32) {
+                continue;
+            }
+            double avg = total == 0 ? Double.MAX_VALUE : distSum / total;
+            if (avg < bestAvgDist) {
+                bestAvgDist = avg;
+                bestBoard = board;
             }
         }
-        if (whiteKings != 1 || blackKings != 1 || whitePawns > 8 || blackPawns > 8 || total > 32) {
-            return null;
-        }
-        return board;
+        return bestBoard;
     }
 
     /** FEN dari hasil klasifikasi, giliran ditebak dari skak bila ada. */
@@ -559,12 +626,15 @@ public class BoardScanner {
 
     public String serializeTemplates() {
         StringBuilder sb = new StringBuilder();
-        for (java.util.Map.Entry<Character, float[]> e : pieceTemplates.entrySet()) {
-            sb.append(e.getKey());
-            for (float v : e.getValue()) {
-                sb.append(',').append(Math.round(v * 1000f));
+        for (java.util.Map<Character, float[]> set : templateSets) {
+            for (java.util.Map.Entry<Character, float[]> e : set.entrySet()) {
+                sb.append(e.getKey());
+                for (float v : e.getValue()) {
+                    sb.append(',').append(Math.round(v * 1000f));
+                }
+                sb.append(';');
             }
-            sb.append(';');
+            sb.append('#');
         }
         return sb.toString();
     }
@@ -572,14 +642,19 @@ public class BoardScanner {
     public void deserializeTemplates(String data) {
         if (data == null || data.isEmpty()) return;
         try {
-            for (String part : data.split(";")) {
-                if (part.length() < 2) continue;
-                char piece = part.charAt(0);
-                String[] nums = part.substring(2).split(",");
-                if (nums.length != PATCH * PATCH) continue;
-                float[] tpl = new float[PATCH * PATCH];
-                for (int i = 0; i < tpl.length; i++) tpl[i] = Integer.parseInt(nums[i]) / 1000f;
-                pieceTemplates.put(piece, tpl);
+            for (String setData : data.split("#")) {
+                if (setData.isEmpty()) continue;
+                java.util.Map<Character, float[]> set = new java.util.HashMap<>();
+                for (String part : setData.split(";")) {
+                    if (part.length() < 2) continue;
+                    char piece = part.charAt(0);
+                    String[] nums = part.substring(2).split(",");
+                    if (nums.length != PATCH * PATCH) continue;
+                    float[] tpl = new float[PATCH * PATCH];
+                    for (int i = 0; i < tpl.length; i++) tpl[i] = Integer.parseInt(nums[i]) / 1000f;
+                    set.put(piece, tpl);
+                }
+                if (!set.isEmpty()) templateSets.add(set);
             }
         } catch (Exception ignored) {
         }

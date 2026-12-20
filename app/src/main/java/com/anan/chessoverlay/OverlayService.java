@@ -167,7 +167,7 @@ public class OverlayService extends Service {
                 if (evalTextView != null) {
                     evalTextView.setText(evalText);
                 }
-                if (bestMoveUci != null && !bestMoveUci.isEmpty()) {
+                if (bestMoveUci != null && !bestMoveUci.isEmpty() && isLegalMove(bestMoveUci)) {
                     lastBestMove = bestMoveUci;
                     if (panelBoardView != null) panelBoardView.setBestMove(bestMoveUci);
                     if (arHintView != null && lastCorners != null && currentMode == OverlayMode.AR_PLAYING) {
@@ -178,6 +178,7 @@ public class OverlayService extends Service {
 
             @Override
             public void onBestMove(String bestMoveUci) {
+                if (!isLegalMove(bestMoveUci)) return;
                 lastBestMove = bestMoveUci;
                 if (panelBoardView != null) panelBoardView.setBestMove(bestMoveUci);
                 if (arHintView != null && lastCorners != null && currentMode == OverlayMode.AR_PLAYING) {
@@ -194,14 +195,11 @@ public class OverlayService extends Service {
 
             @Override
             public void onError(String message) {
-                if (statusTextView != null) statusTextView.setText(message);
-                // Fallback aman tanpa binary: evaluasi material ChessEngineAdvisor.
-                syncBoardState();
-                lastAdvice = advisor.evaluate(boardState);
-                if (lastAdvice != null && panelBoardView != null) {
-                    panelBoardView.setBestMove(lastAdvice.bestUci);
+                // Engine menyalakan ulang dirinya sendiri; jangan tampilkan
+                // saran fallback hardcoded yang bisa ilegal di posisi ini.
+                if (statusTextView != null) {
+                    statusTextView.setText(message + " Menyalakan ulang engine...");
                 }
-                refreshRenderer();
             }
         });
     }
@@ -860,6 +858,14 @@ public class OverlayService extends Service {
             if (panelBoardView != null) panelBoardView.invalidate();
             analyzeCurrentPosition();
             return true;
+        }
+        return false;
+    }
+
+    private boolean isLegalMove(String uci) {
+        if (uci == null || uci.length() < 4) return false;
+        for (ChessGame.Move m : game.generateLegalMoves()) {
+            if (m.toUci().equals(uci)) return true;
         }
         return false;
     }

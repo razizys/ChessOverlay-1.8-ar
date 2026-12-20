@@ -49,6 +49,9 @@ public class EngineClient {
     private volatile java.util.List<String> lastPvLine = java.util.Collections.emptyList();
     private volatile String lastEvalText = "";
     private volatile int activeEpoch = 0;
+    private volatile int activeDepth = 20;
+    private volatile int restartCount = 0;
+    private volatile boolean intentionalShutdown = false;
 
     public EngineClient(Context context, Listener listener) {
         this.context = context.getApplicationContext();
@@ -98,6 +101,7 @@ public class EngineClient {
         if (fen == null || fen.isEmpty()) return;
         activeEpoch++;
         activeFen = fen;
+        activeDepth = depth;
         currentSideToMove = sideToMove;
         lastPvMove = "";
         lastPvLine = java.util.Collections.emptyList();
@@ -113,6 +117,7 @@ public class EngineClient {
     }
 
     public synchronized void shutdown() {
+        intentionalShutdown = true;
         running = false;
         ready = false;
         try {
@@ -137,8 +142,34 @@ public class EngineClient {
             stdin.newLine();
             stdin.flush();
         } catch (IOException e) {
-            notifyError("Gagal mengirim perintah engine: " + e.getMessage());
+            // Stream putus (proses Stockfish mati): nyalakan ulang otomatis
+            // dan ulangi analisis posisi terakhir, jangan tampilkan fallback.
+            restartEngine();
         }
+    }
+
+    private void restartEngine() {
+        if (intentionalShutdown) return;
+        if (++restartCount > 5) {
+            notifyError("Stockfish berulang kali berhenti. Tutup lalu buka lagi overlay.");
+            return;
+        }
+        synchronized (this) {
+            running = false;
+            ready = false;
+            try { if (process != null) process.destroy(); } catch (Exception ignored) {}
+            stdin = null;
+            process = null;
+        }
+        mainHandler.postDelayed(() -> {
+            synchronized (EngineClient.this) {
+                if (intentionalShutdown || running) return;
+                start();
+            }
+            if (!activeFen.isEmpty()) {
+                analyzeFen(activeFen, currentSideToMove, activeDepth);
+            }
+        }, 400);
     }
 
     private void readLoop() {
@@ -147,6 +178,7 @@ public class EngineClient {
             while (running && (line = br.readLine()) != null) {
                 if (line.equals("readyok")) {
                     ready = true;
+                    restartCount = 0;
                     mainHandler.post(listener::onReady);
                 } else if (line.startsWith("info ") && line.contains(" score ")) {
                     int depth = parseDepth(line);
@@ -193,9 +225,13 @@ public class EngineClient {
                 }
             }
         } catch (IOException e) {
-            if (running) {
-                notifyError("Koneksi Stockfish terputus: " + e.getMessage());
+            if (running && !intentionalShutdown) {
+                restartEngine();
             }
+        }
+        if (running && !intentionalShutdown) {
+            // readLine mengembalikan null: proses engine mati di tengah jalan.
+            restartEngine();
         }
     }
 
