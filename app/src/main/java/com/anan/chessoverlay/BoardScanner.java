@@ -410,7 +410,7 @@ public class BoardScanner {
         int fh = frame.getHeight();
         Matrix m = new Matrix();
         m.setPolyToPoly(new float[]{0, 0, 8, 0, 8, 8, 0, 8}, 0, frameCorners, 0, 4);
-        float[][] patches = new float[64][PATCH * PATCH];
+        float[][] patches = new float[64][PATCH * PATCH + 1];
         float[] pt = new float[2];
         for (int row = 0; row < 8; row++) {
             for (int col = 0; col < 8; col++) {
@@ -435,13 +435,17 @@ public class BoardScanner {
                         sum += lum;
                     }
                 }
-                float mean = sum / patch.length;
+                float mean = sum / (PATCH * PATCH);
                 float var = 0f;
-                for (float v : patch) var += (v - mean) * (v - mean);
-                float std = (float) Math.sqrt(var / patch.length);
-                for (int i = 0; i < patch.length; i++) {
+                for (int i = 0; i < PATCH * PATCH; i++) var += (patch[i] - mean) * (patch[i] - mean);
+                float std = (float) Math.sqrt(var / (PATCH * PATCH));
+                for (int i = 0; i < PATCH * PATCH; i++) {
                     patch[i] = std > 1f ? (patch[i] - mean) / std : 0f;
                 }
+                // Fitur kecerahan berbobot: membedakan warna bidak (Putih
+                // terang vs Hitam gelap) yang hilang saat normalisasi bentuk.
+                // Tanpa ini Gajah Putih bisa terbaca Pion Hitam.
+                patch[PATCH * PATCH] = (mean - 128f) / 12f;
             }
         }
         return patches;
@@ -649,8 +653,8 @@ public class BoardScanner {
                     if (part.length() < 2) continue;
                     char piece = part.charAt(0);
                     String[] nums = part.substring(2).split(",");
-                    if (nums.length != PATCH * PATCH) continue;
-                    float[] tpl = new float[PATCH * PATCH];
+                    if (nums.length != PATCH * PATCH + 1) continue;
+                    float[] tpl = new float[PATCH * PATCH + 1];
                     for (int i = 0; i < tpl.length; i++) tpl[i] = Integer.parseInt(nums[i]) / 1000f;
                     set.put(piece, tpl);
                 }

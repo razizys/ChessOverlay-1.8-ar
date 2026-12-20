@@ -189,6 +189,7 @@ public class OverlayService extends Service {
             @Override
             public void onAdvice(String bestUci, String ponderUci,
                                  java.util.List<String> pvLine, String evalText) {
+                if (!isLegalMove(bestUci)) return; // hasil analisis posisi lama
                 lastAdvice = ChessEngineAdvisor.fromEngine(bestUci, ponderUci, evalText, pvLine);
                 refreshRenderer();
             }
@@ -363,7 +364,7 @@ public class OverlayService extends Service {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = Ui.makeText(this, "Chess Overlay 1.8", Ui.TEXT_PRIMARY, 12.5f, true);
+        TextView title = Ui.makeText(this, "Chess Overlay 2.7", Ui.TEXT_PRIMARY, 12.5f, true);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         header.addView(title, titleLp);
 
@@ -410,6 +411,10 @@ public class OverlayService extends Service {
         row1.addView(btnFlip, btnLp);
         row1.addView(btnUndo, btnLp);
         row1.addView(btnReset, btnLp);
+        btnSize.setSingleLine(true);
+        btnFlip.setSingleLine(true);
+        btnUndo.setSingleLine(true);
+        btnReset.setSingleLine(true);
         root.addView(row1);
 
         // Size slider container (140-340 dp)
@@ -871,6 +876,12 @@ public class OverlayService extends Service {
     }
 
     private void analyzeCurrentPosition() {
+        // Posisi berubah: buang saran lama seketika agar panah/pill basi
+        // dari posisi sebelumnya tidak tampil di posisi baru.
+        lastBestMove = "";
+        lastAdvice = null;
+        if (panelBoardView != null) panelBoardView.setBestMove("");
+        if (arHintView != null) arHintView.clearHint();
         syncBoardState();
         refreshRenderer();
         if (engine != null) {
