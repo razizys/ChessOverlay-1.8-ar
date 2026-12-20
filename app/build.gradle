@@ -46,3 +46,25 @@ android {
 dependencies {
     // Sengaja tanpa dependensi eksternal agar build cepat, ringan, dan bebas konflik Maven.
 }
+
+// Cegah APK stub: EngineClient mengeksekusi libstockfish.so dari
+// nativeLibraryDir, tetapi binary itu di-gitignore dan diunduh oleh CI.
+// Tanpa pemeriksaan ini assembleDebug tetap "sukses" menghasilkan APK
+// ~67 KB tanpa Stockfish, yang baru gagal saat runtime.
+tasks.register('verifyStockfish') {
+    doLast {
+        def stockfish = file('src/main/jniLibs/arm64-v8a/libstockfish.so')
+        if (!stockfish.isFile() || stockfish.length() == 0L) {
+            throw new GradleException(
+                'libstockfish.so tidak ditemukan di app/src/main/jniLibs/arm64-v8a/. ' +
+                'Unduh stockfish-android-arm64-universal.tar.gz dari rilis resmi sf_19 ' +
+                'dan letakkan binary-nya sebagai libstockfish.so, atau build lewat ' +
+                'GitHub Actions (.github/workflows/build-apk.yml) yang mengunduhnya otomatis.')
+        }
+        logger.lifecycle("Stockfish: ${stockfish} (${stockfish.length()} bytes)")
+    }
+}
+
+tasks.named('preBuild') {
+    dependsOn tasks.named('verifyStockfish')
+}
