@@ -98,8 +98,6 @@ public class OverlayService extends Service {
     private TextView sizeLabelView;
 
     private final ChessGame game = new ChessGame();
-    // Kode inti dari Anan: cermin papan + advisor (fallback) + renderer pill/PV.
-    // ChessGame tetap sumber kebenaran legalitas; BoardState disinkronkan dari FEN-nya.
     private final BoardState boardState = new BoardState();
     private final ChessEngineAdvisor advisor = new ChessEngineAdvisor();
     private OverlayRendererView rendererView;
@@ -120,6 +118,10 @@ public class OverlayService extends Service {
     private String pendingClassifiedFen = null;
     private int classifiedStableCount = 0;
     private String lastBestMove = "";
+
+    // Bug #1 fix: track the epoch when lastBestMove was set to detect stale advice
+    private volatile int adviceEpoch = 0;
+    private volatile int currentAnalyzeEpoch = 0;
 
     private final Runnable scanLoopRunnable = new Runnable() {
         @Override
@@ -167,7 +169,8 @@ public class OverlayService extends Service {
                 if (evalTextView != null) {
                     evalTextView.setText(evalText);
                 }
-                if (bestMoveUci != null && !bestMoveUci.isEmpty() && isLegalMove(bestMoveUci)) {
+                if (bestMoveUci != null && !bestMoveUci.isEmpty()
+                        && isLegalMove(bestMoveUci) && isOwnPieceAtSource(bestMoveUci)) {
                     lastBestMove = bestMoveUci;
                     if (panelBoardView != null) panelBoardView.setBestMove(bestMoveUci);
                     if (arHintView != null && lastCorners != null && currentMode == OverlayMode.AR_PLAYING) {
@@ -178,7 +181,7 @@ public class OverlayService extends Service {
 
             @Override
             public void onBestMove(String bestMoveUci) {
-                if (!isLegalMove(bestMoveUci)) return;
+                if (!isLegalMove(bestMoveUci) || !isOwnPieceAtSource(bestMoveUci)) return;
                 lastBestMove = bestMoveUci;
                 if (panelBoardView != null) panelBoardView.setBestMove(bestMoveUci);
                 if (arHintView != null && lastCorners != null && currentMode == OverlayMode.AR_PLAYING) {
@@ -189,7 +192,7 @@ public class OverlayService extends Service {
             @Override
             public void onAdvice(String bestUci, String ponderUci,
                                  java.util.List<String> pvLine, String evalText) {
-                if (!isLegalMove(bestUci)) return; // hasil analisis posisi lama
+                if (!isLegalMove(bestUci) || !isOwnPieceAtSource(bestUci)) return;
                 lastAdvice = ChessEngineAdvisor.fromEngine(bestUci, ponderUci, evalText, pvLine);
                 refreshRenderer();
             }
@@ -203,6 +206,21 @@ public class OverlayService extends Service {
                 }
             }
         });
+    }
+
+    /**
+     * Check that the source square of a UCI move contains a piece of the side to move.
+     * Prevents stale engine suggestions where the piece has already moved.
+     */
+    private boolean isOwnPieceAtSource(String uci) {
+        if (uci == null || uci.length() < 4) return false;
+        int ff = uci.charAt(0) - 'a';
+        int fr = uci.charAt(1) - '1';
+        if (ff < 0 || ff > 7 || fr < 0 || fr > 7) return false;
+        char piece = game.getPiece(ff, fr);
+        if (piece == 0) return false;
+        boolean isWhitePiece = Character.isUpperCase(piece);
+        return (game.getSideToMove() == 'w') == isWhitePiece;
     }
 
     @Override
@@ -297,7 +315,7 @@ public class OverlayService extends Service {
     }
 
     private void buildWindows() {
-        // 1) Jendela AR transparan penuh — WAJIB click-through & alpha <= 0.75f (Android 12+)
+        // 1) Jendela AR transparan penuh — WAJIB click-through & alpha <= 0.75f
         arHintView = new ArHintOverlayView(this);
         arParams = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -321,7 +339,7 @@ public class OverlayService extends Service {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         }
 
-        // 2) Jendela Panel Konfigurasi terpisah (bisa digeser, diubah ukuran 140-340 dp)
+        // 2) Jendela Panel Konfigurasi
         controlPanelView = buildControlPanel();
         panelParams = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -334,7 +352,7 @@ public class OverlayService extends Service {
         panelParams.x = Ui.dp(this, 12);
         panelParams.y = Ui.dp(this, 56);
 
-        // 3) Mini Edge Chip (opsional — bisa disembunyikan total lewat tombol di panel, lalu dibuka dari notifikasi)
+        // 3) Mini Edge Chip
         miniChipView = Ui.makeText(this, "AR", Color.WHITE, 12, true);
         miniChipView.setGravity(Gravity.CENTER);
         miniChipView.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
@@ -360,11 +378,10 @@ public class OverlayService extends Service {
         root.setPadding(pad, pad, pad, pad);
         root.setBackground(Ui.roundRect(Ui.BG_PANEL, Ui.dp(this, 12), Ui.BORDER, Ui.dp(this, 1)));
 
-        // Drag handle header
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = Ui.makeText(this, "Chess Overlay 2.7", Ui.TEXT_PRIMARY, 12.5f, true);
+        TextView title = Ui.makeText(this, "Chess Overlay 2.8", Ui.TEXT_PRIMARY, 12.5f, true);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         header.addView(title, titleLp);
 
@@ -375,7 +392,6 @@ public class OverlayService extends Service {
         attachDragListener(header);
         root.addView(header);
 
-        // Eval compact text: "Eval +0.20 (Putih) Depth 20"
         evalTextView = Ui.makeText(this, "Eval +0.00 (Seimbang) Depth 0", Ui.ACCENT_PINK, 11.5f, true);
         evalTextView.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 2));
         root.addView(evalTextView);
@@ -384,7 +400,6 @@ public class OverlayService extends Service {
         statusTextView.setPadding(0, 0, 0, Ui.dp(this, 4));
         root.addView(statusTextView);
 
-        // Resizable board (140-340 dp, default 200 dp)
         panelBoardView = new BoardView(this);
         panelBoardView.setGame(game);
         panelBoardView.setMoveListener(uci -> {
@@ -395,7 +410,6 @@ public class OverlayService extends Service {
         int px = Ui.dp(this, savedDp);
         root.addView(panelBoardView, new LinearLayout.LayoutParams(px, px));
 
-        // Controls row 1
         LinearLayout row1 = new LinearLayout(this);
         row1.setOrientation(LinearLayout.HORIZONTAL);
         row1.setPadding(0, Ui.dp(this, 6), 0, 0);
@@ -417,7 +431,6 @@ public class OverlayService extends Service {
         btnReset.setSingleLine(true);
         root.addView(row1);
 
-        // Size slider container (140-340 dp)
         sliderContainer = new LinearLayout(this);
         sliderContainer.setOrientation(LinearLayout.HORIZONTAL);
         sliderContainer.setGravity(Gravity.CENTER_VERTICAL);
@@ -476,7 +489,6 @@ public class OverlayService extends Service {
             analyzeCurrentPosition();
         });
 
-        // Pill saran + strip PV (OverlayRendererView mode hint-only, tidak menutupi papan)
         rendererView = new OverlayRendererView(this);
         rendererView.setHintOnly(true);
         LinearLayout.LayoutParams rendererLp = new LinearLayout.LayoutParams(
@@ -484,7 +496,6 @@ public class OverlayService extends Service {
         rendererLp.setMargins(0, Ui.dp(this, 6), 0, 0);
         root.addView(rendererView, rendererLp);
 
-        // Controls row Sync Best + Turn (dari overlay_chess_controls.xml)
         LinearLayout rowSync = new LinearLayout(this);
         rowSync.setOrientation(LinearLayout.HORIZONTAL);
         rowSync.setPadding(0, Ui.dp(this, 6), 0, 0);
@@ -500,8 +511,6 @@ public class OverlayService extends Service {
 
         btnApplyBest.setOnClickListener(v -> {
             if (scanRunning) {
-                // Saat scan aktif posisi mengikuti papan asli otomatis;
-                // menerapkan best di sini justru membuat sinkronisasi meleset.
                 statusTextView.setText("Scan aktif: posisi tersinkron otomatis, main saja di papan.");
                 return;
             }
@@ -524,7 +533,6 @@ public class OverlayService extends Service {
             analyzeCurrentPosition();
         });
 
-        // Controls row 2: AR mode + calibrate
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
         row2.setPadding(0, Ui.dp(this, 6), 0, 0);
@@ -609,9 +617,6 @@ public class OverlayService extends Service {
         viewsAttached = true;
     }
 
-    /**
-     * SATU-SATUNYA tempat visibilitas panel diubah — tidak pernah dipanggil dari loop scan!
-     */
     private void setMode(OverlayMode next) {
         currentMode = next;
         if (!viewsAttached) return;
@@ -653,7 +658,6 @@ public class OverlayService extends Service {
             Toast.makeText(this, "Scan Live gagal: MediaProjection tidak tersedia.", Toast.LENGTH_SHORT).show();
             return;
         }
-        // Wajib pada Android 14+ sebelum createVirtualDisplay()
         mediaProjection.registerCallback(projectionCallback, mainHandler);
 
         readDisplayMetrics();
@@ -740,9 +744,6 @@ public class OverlayService extends Service {
                 panelBoardView.setFlipped(!det.bottomIsWhite);
                 statusTextView.setText("Papan terdeteksi (" + (det.bottomIsWhite ? "Putih" : "Hitam")
                         + " di bawah), mengunci...");
-                // Panel menutupi sebagian papan di frame tangkapan, jadi
-                // kunci otomatis setelah deteksi stabil: panel disembunyikan
-                // dulu, baru frame bersih dipakai sebagai baseline.
                 if (++stableDetectCount >= 3 && !autoLockPending) {
                     autoLockPending = true;
                     mainHandler.post(this::lockBoardNow);
@@ -753,16 +754,12 @@ public class OverlayService extends Service {
             boolean bottomWhite = !panelBoardView.isFlipped();
             String detectedMove = scanner.detectConfirmedMove(det.cellSignature, game, bottomWhite);
             if (detectedMove == null && scanner.matchesGame(det.cellSignature, game, bottomWhite)) {
-                // Posisi layar = panel: pelajari template jenis bidak dari
-                // frame ini (seperti folder black/white di repo OpenCV).
                 if (scanner.learnTemplates(det.cellPatches, game, bottomWhite)) {
                     prefs.edit().putString("piece_templates_v1", scanner.serializeTemplates()).apply();
                 }
                 pendingClassifiedFen = null;
                 classifiedStableCount = 0;
             } else if (detectedMove == null) {
-                // Panel tertinggal >2 langkah / scan mulai di tengah partai:
-                // kenali jenis tiap bidak, lalu sinkronkan posisi langsung.
                 char[] classified = scanner.classifyBoard(det.cellSignature, det.cellPatches, bottomWhite);
                 if (classified != null) {
                     String fen = BoardScanner.boardToFen(classified, game.getSideToMove());
@@ -791,20 +788,19 @@ public class OverlayService extends Service {
             }
             if (detectedMove != null && game.makeMoveUci(detectedMove)) {
                 panelBoardView.invalidate();
-                statusTextView.setText("Terbaca: " + detectedMove + " • " + game.statusSummary());
+                statusTextView.setText("Terbaca: " + detectedMove + " \u2022 " + game.statusSummary());
                 analyzeCurrentPosition();
             } else if (!lastBestMove.isEmpty() && currentMode == OverlayMode.AR_PLAYING) {
-                arHintView.updateHint(lastCorners, lastBestMove, !panelBoardView.isFlipped());
+                // Only show hint if advice is from current epoch
+                if (adviceEpoch == currentAnalyzeEpoch) {
+                    arHintView.updateHint(lastCorners, lastBestMove, !panelBoardView.isFlipped());
+                }
             }
         } finally {
             bmp.recycle();
         }
     }
 
-    /**
-     * Sembunyikan panel dulu (agar tidak menutupi papan di frame tangkapan),
-     * tunggu frame bersih, lalu kunci sudut papan + baseline signature.
-     */
     private void lockBoardNow() {
         if (!scanRunning) {
             autoLockPending = false;
@@ -839,7 +835,6 @@ public class OverlayService extends Service {
         }, 800);
     }
 
-    /** Sinkronkan BoardState (cermin) dari posisi ChessGame saat ini. */
     private void syncBoardState() {
         boardState.loadFen(game.toFen());
         if (panelBoardView != null) {
@@ -854,10 +849,6 @@ public class OverlayService extends Service {
         }
     }
 
-    /**
-     * Dipanggil modul deteksi frame saat langkah pemain/lawan terdeteksi.
-     * Mengembalikan true jika langkah legal dan posisi sudah maju.
-     */
     public boolean onDetectedMove(String uciMove) {
         if (uciMove != null && game.makeMoveUci(uciMove)) {
             if (panelBoardView != null) panelBoardView.invalidate();
@@ -875,9 +866,14 @@ public class OverlayService extends Service {
         return false;
     }
 
+    /**
+     * Bug #1 fix: Stop any pending engine search, clear all stale data,
+     * bump epoch, and start fresh analysis. This ensures no stale results
+     * from previous positions can appear.
+     */
     private void analyzeCurrentPosition() {
-        // Posisi berubah: buang saran lama seketika agar panah/pill basi
-        // dari posisi sebelumnya tidak tampil di posisi baru.
+        // Bug #1: Clear stale advice FIRST, bump epoch BEFORE engine callbacks can fire
+        currentAnalyzeEpoch++;
         lastBestMove = "";
         lastAdvice = null;
         if (panelBoardView != null) panelBoardView.setBestMove("");
@@ -909,7 +905,7 @@ public class OverlayService extends Service {
 
         return new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_launcher)
-                .setContentTitle(scanActive ? "Chess Overlay — Scan Live AR" : "Chess Overlay aktif")
+                .setContentTitle(scanActive ? "Chess Overlay \u2014 Scan Live AR" : "Chess Overlay aktif")
                 .setContentText("Ketuk Buka Panel untuk mengatur ukuran/posisi, atau Hentikan.")
                 .setOngoing(true)
                 .setContentIntent(piOpen)

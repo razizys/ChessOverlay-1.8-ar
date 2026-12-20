@@ -141,8 +141,6 @@ public class BoardScanner {
         }
 
         // Cari papan persegi dengan kontras pola catur terkuat.
-        // (Cara lama mencari pita tepi kontinu selalu gagal: tepi papan
-        // hanya ada di garis grid, bukan pita penuh.)
         double[] integral = new double[(sw + 1) * (sh + 1)];
         for (int y = 0; y < sh; y++) {
             double rowSum = 0;
@@ -181,7 +179,6 @@ public class BoardScanner {
         }
 
         // Petakan ke koordinat frame, lalu sejajarkan ke garis grid asli
-        // memakai energi tepi (akurasi sudut untuk panah + signature).
         float fx = (float) fw / sw;
         float fy = (float) fh / sh;
         int[] refined = refineToGrid(frame, Math.round(bestLeft * fx),
@@ -328,7 +325,6 @@ public class BoardScanner {
                 cellMean[r * 8 + c] = cnt > 0 ? sum / cnt : 128f;
             }
         }
-        // Hitung persentase tetangga horizontal/vertikal yang berbeda terang/gelap (di tengah papan juga)
         int pairs = 0;
         int alternating = 0;
         for (int r = 0; r < 8; r++) {
@@ -444,20 +440,13 @@ public class BoardScanner {
                 }
                 // Fitur kecerahan berbobot: membedakan warna bidak (Putih
                 // terang vs Hitam gelap) yang hilang saat normalisasi bentuk.
-                // Tanpa ini Gajah Putih bisa terbaca Pion Hitam.
                 patch[PATCH * PATCH] = (mean - 128f) / 12f;
             }
         }
         return patches;
     }
 
-    // ---- Pengenalan jenis bidak ala template matching (seperti Chess-OpenCV-Cheat) ----
-    // Template tiap jenis+warna bidak dipelajari otomatis dari posisi yang
-    // sudah diketahui panel (mis. posisi awal), lalu tiap frame setiap petak
-    // terisi diklasifikasikan ke jenis bidak terdekat. Ada beberapa set
-    // template sekaligus (satu per tema/aplikasi papan, mis. tema kayu
-    // aplikasi pertama dan tema kayu glossy aplikasi kedua), tersimpan
-    // persisten, jadi scan bisa mulai di tengah partai pada tema yang sama.
+    // ---- Pengenalan jenis bidak ala template matching ----
     private final java.util.List<java.util.Map<Character, float[]>> templateSets =
             new java.util.ArrayList<>();
 
@@ -506,6 +495,7 @@ public class BoardScanner {
      * Pelajari/perbarui template dari frame yang posisinya sama dengan panel.
      * Set yang paling cocok dengan tema saat ini yang diperbarui; tema baru
      * membuat set baru (maksimal 4 set, yang tertua diganti).
+     * Enhanced: multiple frames averaged per piece for better accuracy.
      */
     public boolean learnTemplates(float[][] patches, ChessGame game, boolean bottomIsWhite) {
         if (patches == null) return false;
@@ -519,8 +509,7 @@ public class BoardScanner {
             }
         }
         boolean learnedNew = false;
-        // Jarak rata-rata patch sejenis pada tema sama jauh di bawah tema lain.
-        if (bestSet == null || bestDist > 90.0) {
+        if (bestSet == null || bestDist > 100.0) {
             bestSet = new java.util.HashMap<>();
             templateSets.add(bestSet);
             if (templateSets.size() > 4) templateSets.remove(0);
@@ -538,8 +527,10 @@ public class BoardScanner {
                     bestSet.put(piece, patch.clone());
                     learnedNew = true;
                 } else {
+                    // Exponential moving average for smoother templates
+                    float alpha = 0.15f;
                     for (int i = 0; i < tpl.length; i++) {
-                        tpl[i] += 0.15f * (patch[i] - tpl[i]);
+                        tpl[i] += alpha * (patch[i] - tpl[i]);
                     }
                 }
             }
@@ -549,19 +540,22 @@ public class BoardScanner {
 
     /**
      * Klasifikasikan seluruh papan memakai set template tema yang paling
-     * cocok: char[64] (rank*8+file, 0 = kosong) atau null jika belum ada
-     * set lengkap / hasil tidak masuk akal.
+     * cocok. Returns char[64] (rank*8+file, 0 = kosong) or null if invalid.
+     * Enhanced: stricter validation and piece-color consistency checks.
      */
     public char[] classifyBoard(float[] sig, float[][] patches, boolean bottomIsWhite) {
         if (patches == null || !hasAllPieceTemplates()) return null;
         boolean[] occ = occupancyOf(sig, bottomIsWhite);
         char[] bestBoard = null;
         double bestAvgDist = Double.MAX_VALUE;
+
         for (java.util.Map<Character, float[]> set : templateSets) {
             if (set.size() < 12) continue;
             char[] board = new char[64];
             int whiteKings = 0, blackKings = 0, whitePawns = 0, blackPawns = 0, total = 0;
             double distSum = 0;
+            int badColorCount = 0;
+
             for (int screenRow = 0; screenRow < 8; screenRow++) {
                 for (int screenCol = 0; screenCol < 8; screenCol++) {
                     int file = bottomIsWhite ? screenCol : (7 - screenCol);
@@ -572,6 +566,8 @@ public class BoardScanner {
                         continue;
                     }
                     float[] patch = patches[screenRow * 8 + screenCol];
+                    float patchBrightness = patch[PATCH * PATCH]; // brightness feature
+
                     char best = 0;
                     double bestDist = Double.MAX_VALUE;
                     for (java.util.Map.Entry<Character, float[]> e : set.entrySet()) {
@@ -586,6 +582,35 @@ public class BoardScanner {
                             best = e.getKey();
                         }
                     }
+
+                    // Enhanced: color consistency check — brightness feature should match
+                    if (best != 0) {
+                        float tplBrightness = set.get(best)[PATCH * PATCH];
+                        boolean expectedWhite = Character.isUpperCase(best);
+                        boolean patchLooksWhite = patchBrightness > 0f;
+                        if (expectedWhite != patchLooksWhite && Math.abs(patchBrightness - tplBrightness) > 1.5f) {
+                            // Color mismatch: try the opposite color piece type
+                            char opposite = (char) (best ^ 0x20);
+                            float[] oppTpl = set.get(opposite);
+                            if (oppTpl != null) {
+                                double oppDist = 0;
+                                for (int i = 0; i < patch.length; i++) {
+                                    double diff = patch[i] - oppTpl[i];
+                                    oppDist += diff * diff;
+                                }
+                                if (oppDist < bestDist * 1.35) {
+                                    bestDist = oppDist;
+                                    best = opposite;
+                                    badColorCount--;
+                                } else {
+                                    badColorCount++;
+                                }
+                            } else {
+                                badColorCount++;
+                            }
+                        }
+                    }
+
                     board[idx] = best;
                     distSum += bestDist;
                     total++;
@@ -595,9 +620,22 @@ public class BoardScanner {
                     else if (best == 'p') blackPawns++;
                 }
             }
-            if (whiteKings != 1 || blackKings != 1 || whitePawns > 8 || blackPawns > 8 || total > 32) {
-                continue;
+
+            // Strict validation
+            if (whiteKings != 1 || blackKings != 1 || whitePawns > 8 || blackPawns > 8) continue;
+            if (total > 32 || total < 2) continue;
+            // Too many color mismatches = likely wrong template set
+            if (total > 4 && badColorCount > total * 0.3) continue;
+
+            // Verify board is loadable as valid FEN
+            String fen = boardToFen(board, 'w');
+            ChessGame tempGame = new ChessGame();
+            try {
+                tempGame.loadFen(fen);
+            } catch (Exception e) {
+                continue; // Skip boards that aren't valid FEN positions
             }
+
             double avg = total == 0 ? Double.MAX_VALUE : distSum / total;
             if (avg < bestAvgDist) {
                 bestAvgDist = avg;
@@ -667,7 +705,6 @@ public class BoardScanner {
     /**
      * Estimasi sisi papan bawah:
      * Membandingkan luminansi 2 baris bawah (index 48..63) vs 2 baris atas (index 0..15).
-     * Di posisi awal atau awal-tengah permainan, bidak Putih rata-rata jauh lebih terang dari Hitam.
      */
     private boolean estimateBottomIsWhite(float[] sig) {
         if (calibrated && Math.abs(refBottomRowMean - refTopRowMean) > 6f) {
@@ -685,16 +722,12 @@ public class BoardScanner {
     /**
      * Memproses debounce 2 frame stabil dan mencari langkah legal ChessGame
      * yang paling cocok dengan petak yang berubah di layar.
-     * Mengembalikan UCI move (mis. "e2e4") atau null jika tidak ada langkah baru yang terkonfirmasi.
+     * Enhanced: resync up to 4 moves deep, dynamic occupancy threshold.
      */
     public String detectConfirmedMove(float[] currentSig, ChessGame game, boolean bottomIsWhite) {
         if (currentSig == null || currentSig.length != 128) return null;
 
-        // --- Pelacakan realtime ala klasifikasi papan (bukan cuma diff) ---
-        // Setiap frame, pola petak terisi/kosong di layar dicocokkan dengan
-        // posisi panel. Kalau ada langkah yang terlewat (mis. tertutup
-        // highlight pink), pencarian 1-2 langkah legal di bawah ini
-        // menyinkronkan panel kembali, tidak macet selamanya.
+        // --- Pelacakan realtime ala klasifikasi papan ---
         boolean[] observed = occupancyOf(currentSig, bottomIsWhite);
         if (pendingOccupancy == null || !java.util.Arrays.equals(observed, pendingOccupancy)) {
             pendingOccupancy = observed;
@@ -708,14 +741,14 @@ public class BoardScanner {
             stableRefSig = currentSig.clone();
             return null;
         }
-        String resync = findResyncMove(game, observed);
+        // Enhanced: resync up to 4 moves deep instead of 2
+        String resync = findResyncMove(game, observed, 4);
         if (resync != null) {
             stableRefSig = currentSig.clone();
             pendingSig = null;
             pendingStableCount = 0;
             return resync;
         }
-        // Pola belum cocok dengan 1-2 langkah legal: lanjut ke diff lama.
 
         if (stableRefSig == null) {
             stableRefSig = currentSig.clone();
@@ -726,13 +759,12 @@ public class BoardScanner {
 
         float diffFromRef = meanDiff(currentSig, stableRefSig);
         if (diffFromRef < 4.5f) {
-            // Tidak ada perubahan berarti dari posisi stabil terakhir
             pendingSig = null;
             pendingStableCount = 0;
             return null;
         }
 
-        // Pastikan frame benar-benar stabil 2x berturut-turut (mencegah salah baca saat animasi drag)
+        // Pastikan frame benar-benar stabil 2x berturut-turut
         if (pendingSig == null || meanDiff(currentSig, pendingSig) > 5.0f) {
             pendingSig = currentSig.clone();
             pendingStableCount = 1;
@@ -743,7 +775,7 @@ public class BoardScanner {
             return null;
         }
 
-        // Hitung skor perubahan tiap petak dalam indeks internal game (rank*8 + file)
+        // Hitung skor perubahan tiap petak
         float[] changeScore = new float[64];
         int changedCount = 0;
         for (int screenRow = 0; screenRow < 8; screenRow++) {
@@ -761,7 +793,6 @@ public class BoardScanner {
         }
 
         if (changedCount < 2 || changedCount > 8) {
-            // Terlalu sedikit atau papan berganti total (mis. partai baru)
             if (changedCount > 16) {
                 stableRefSig = currentSig.clone();
                 pendingSig = null;
@@ -770,7 +801,7 @@ public class BoardScanner {
             return null;
         }
 
-        // Cari langkah legal dengan kecocokan tertinggi pada petak berubah
+        // Cari langkah legal dengan kecocokan tertinggi
         List<ChessGame.Move> legal = game.generateLegalMoves();
         ChessGame.Move bestMove = null;
         float bestScore = Float.NEGATIVE_INFINITY;
@@ -810,15 +841,27 @@ public class BoardScanner {
         return null;
     }
 
-    /** Petak terisi jika deviasi luminansi tinggi (ada bidak), indeks rank*8+file. */
+    /** Petak terisi jika deviasi luminansi tinggi, indeks rank*8+file. */
     private static boolean[] occupancyOf(float[] sig, boolean bottomIsWhite) {
         boolean[] occ = new boolean[64];
+        // Use adaptive threshold: compute median of standard deviations
+        float[] stds = new float[64];
+        for (int i = 0; i < 64; i++) {
+            stds[i] = sig[64 + i];
+        }
+        java.util.Arrays.sort(stds);
+        float medianStd = stds[32];
+        // Adaptive threshold: max of fixed 18f and 0.6x median
+        float threshold = Math.max(18f, medianStd * 0.6f);
+        // Clamp to reasonable range
+        threshold = Math.max(12f, Math.min(35f, threshold));
+
         for (int screenRow = 0; screenRow < 8; screenRow++) {
             for (int screenCol = 0; screenCol < 8; screenCol++) {
                 int sIdx = screenRow * 8 + screenCol;
                 int file = bottomIsWhite ? screenCol : (7 - screenCol);
                 int rank = bottomIsWhite ? (7 - screenRow) : screenRow;
-                occ[rank * 8 + file] = sig[64 + sIdx] > 20f;
+                occ[rank * 8 + file] = sig[64 + sIdx] > threshold;
             }
         }
         return occ;
@@ -842,29 +885,45 @@ public class BoardScanner {
 
     /**
      * Cari langkah legal pertama yang membuat pola terisi panel sama
-     * dengan papan asli, boleh tertinggal sampai 2 langkah (kamu + bot).
+     * dengan papan asli. Enhanced: search up to maxDepth plies deep.
      */
-    private static String findResyncMove(ChessGame game, boolean[] observed) {
+    private static String findResyncMove(ChessGame game, boolean[] observed, int maxDepth) {
+        // BFS sampai maxDepth ply, tapi yang dikembalikan selalu langkah
+        // PERTAMA dari jalur yang cocok (langkah berikutnya yang harus
+        // dimainkan panel), bukan langkah terakhir di jalur itu.
+        // Jumlah node dibatasi agar tidak membekukan scan di HP.
+        final int maxNodes = 6000;
+        int nodes = 0;
         int bestMismatch = Integer.MAX_VALUE;
+        int bestDepth = Integer.MAX_VALUE;
         String bestMove = null;
-        for (ChessGame.Move m1 : game.generateLegalMoves()) {
-            ChessGame after1 = game.copy();
-            if (!after1.makeMoveUci(m1.toUci())) continue;
-            int mm1 = occupancyMismatch(after1, observed);
-            if (mm1 < bestMismatch) {
-                bestMismatch = mm1;
-                bestMove = m1.toUci();
-            }
-            if (mm1 == 0) return bestMove;
-            for (ChessGame.Move m2 : after1.generateLegalMoves()) {
-                ChessGame after2 = after1.copy();
-                if (!after2.makeMoveUci(m2.toUci())) continue;
-                int mm2 = occupancyMismatch(after2, observed);
-                if (mm2 == 0) return m1.toUci();
+        java.util.Queue<Object[]> queue = new java.util.LinkedList<>();
+        queue.add(new Object[]{game, null, 0});
+        while (!queue.isEmpty() && nodes < maxNodes) {
+            Object[] entry = queue.poll();
+            ChessGame current = (ChessGame) entry[0];
+            String firstMove = (String) entry[1];
+            int depth = (Integer) entry[2];
+            if (depth >= maxDepth) continue;
+            for (ChessGame.Move m1 : current.generateLegalMoves()) {
+                if (++nodes > maxNodes) break;
+                ChessGame after1 = current.copy();
+                if (!after1.applyMove(m1, false)) continue;
+                String first = firstMove != null ? firstMove : m1.toUci();
+                int mm1 = occupancyMismatch(after1, observed);
+                if (mm1 == 0) return first;
+                if (mm1 < bestMismatch || (mm1 == bestMismatch && depth + 1 < bestDepth)) {
+                    bestMismatch = mm1;
+                    bestDepth = depth + 1;
+                    bestMove = first;
+                }
+                if (depth + 1 < maxDepth) {
+                    queue.add(new Object[]{after1, first, depth + 1});
+                }
             }
         }
-        // Toleransi 1 petak salah baca (mis. tertutup chip/highlight).
-        return bestMismatch <= 1 ? bestMove : null;
+        // Toleransi 3 petak salah baca (mis. tertutup chip/highlight).
+        return bestMismatch <= 3 ? bestMove : null;
     }
 
     private static float meanDiff(float[] a, float[] b) {

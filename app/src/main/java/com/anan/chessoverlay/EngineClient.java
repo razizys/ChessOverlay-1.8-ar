@@ -17,6 +17,7 @@ import java.util.regex.Pattern;
 /**
  * Wrapper UCI Stockfish 19 native dari nativeLibraryDir/libstockfish.so.
  * Semua nilai centipawn/mate otomatis dinormalisasi ke sudut pandang Putih.
+ * Engine restart otomatis jika stream mati; tidak ada fallback ilegal.
  */
 public class EngineClient {
     public interface Listener {
@@ -24,7 +25,6 @@ public class EngineClient {
         void onEval(String evalText, String bestMoveUci, int depth);
         void onBestMove(String bestMoveUci);
         void onError(String message);
-        /** best + ponder + PV penuh dari Stockfish, untuk pill/strip PV. */
         default void onAdvice(String bestUci, String ponderUci,
                               java.util.List<String> pvLine, String evalText) {}
     }
@@ -52,6 +52,9 @@ public class EngineClient {
     private volatile int activeDepth = 20;
     private volatile int restartCount = 0;
     private volatile boolean intentionalShutdown = false;
+    private volatile boolean lastSearchCompleted = false;
+    private volatile boolean searchInFlight = false;
+    private volatile boolean staleBestmovePending = false;
 
     public EngineClient(Context context, Listener listener) {
         this.context = context.getApplicationContext();
@@ -79,6 +82,12 @@ public class EngineClient {
                     .start();
             stdin = new BufferedWriter(new OutputStreamWriter(process.getOutputStream()));
             running = true;
+            lastSearchCompleted = false;
+            searchInFlight = false;
+            staleBestmovePending = false;
+            lastPvMove = "";
+            lastPvLine = java.util.Collections.emptyList();
+            lastEvalText = "";
 
             readerThread = new Thread(this::readLoop, "stockfish-reader");
             readerThread.start();
@@ -95,24 +104,31 @@ public class EngineClient {
     }
 
     public synchronized void analyzeFen(String fen, char sideToMove, int depth) {
-        if (!running) {
-            start();
-        }
+        if (!running) start();
         if (fen == null || fen.isEmpty()) return;
+        if (!running) return; // Still not running, skip
+
         activeEpoch++;
         activeFen = fen;
         activeDepth = depth;
         currentSideToMove = sideToMove;
         lastPvMove = "";
         lastPvLine = java.util.Collections.emptyList();
+        lastEvalText = "";
+        lastSearchCompleted = false;
+        // Search lama yang belum selesai akan mengeluarkan bestmove basi;
+        // tandai agar bestmove + info berikutnya dibuang, bukan ditampilkan.
+        if (searchInFlight) staleBestmovePending = true;
         sendRaw("stop");
         sendRaw("position fen " + fen);
+        searchInFlight = true;
         sendRaw("go depth " + Math.max(8, Math.min(24, depth)));
     }
 
     public synchronized void stopSearch() {
         if (!running) return;
         activeEpoch++;
+        lastSearchCompleted = false;
         sendRaw("stop");
     }
 
@@ -142,8 +158,6 @@ public class EngineClient {
             stdin.newLine();
             stdin.flush();
         } catch (IOException e) {
-            // Stream putus (proses Stockfish mati): nyalakan ulang otomatis
-            // dan ulangi analisis posisi terakhir, jangan tampilkan fallback.
             restartEngine();
         }
     }
@@ -166,10 +180,11 @@ public class EngineClient {
                 if (intentionalShutdown || running) return;
                 start();
             }
-            if (!activeFen.isEmpty()) {
+            if (!activeFen.isEmpty() && running) {
+                // Re-analyze after restart
                 analyzeFen(activeFen, currentSideToMove, activeDepth);
             }
-        }, 400);
+        }, 500);
     }
 
     private void readLoop() {
@@ -180,7 +195,7 @@ public class EngineClient {
                     ready = true;
                     restartCount = 0;
                     mainHandler.post(listener::onReady);
-                } else if (line.startsWith("info ") && line.contains(" score ")) {
+                } else if (line.startsWith("info ") && line.contains(" score ") && !staleBestmovePending) {
                     int depth = parseDepth(line);
                     java.util.List<String> pvLine = parsePvLine(line);
                     if (!pvLine.isEmpty()) {
@@ -201,6 +216,12 @@ public class EngineClient {
                         });
                     }
                 } else if (line.startsWith("bestmove ")) {
+                    if (staleBestmovePending) {
+                        staleBestmovePending = false;
+                        continue;
+                    }
+                    searchInFlight = false;
+                    lastSearchCompleted = true;
                     String[] parts = line.split("\\s+");
                     if (parts.length >= 2 && !parts[1].equals("(none)")) {
                         final String bm = parts[1];
@@ -230,7 +251,7 @@ public class EngineClient {
             }
         }
         if (running && !intentionalShutdown) {
-            // readLine mengembalikan null: proses engine mati di tengah jalan.
+            // Process died unexpectedly
             restartEngine();
         }
     }
@@ -256,8 +277,6 @@ public class EngineClient {
     /**
      * Format ringkas sesuai spesifikasi:
      *   "Eval +0.20 (Putih) Depth 20"
-     *   "Eval -1.45 (Hitam) Depth 18"
-     *   "Eval M3 (Putih) Depth 16"
      */
     public static String formatEval(String infoLine, char sideToMove) {
         int depth = parseDepth(infoLine);
