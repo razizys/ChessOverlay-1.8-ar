@@ -148,9 +148,15 @@ public class OverlayRendererView extends View {
 
     private void drawHintStrip(Canvas canvas, float w, float h) {
         if (advice == null) return;
+        String evalShort = advice.evalText == null ? ""
+                : advice.evalText.replace("Eval ", "").replaceAll(" Depth \\d+", "");
         String pillText = "Terbaik: " + advice.bestSanLabel + " (" + advice.bestUci + ")"
-                + (advice.evalText == null || advice.evalText.isEmpty() ? "" : " \u2022 " + advice.evalText);
-        textPaint.setTextSize(Math.min(34f, w / 17f));
+                + (evalShort.isEmpty() ? "" : " \u2022 " + evalShort);
+        textPaint.setTextSize(34f);
+        float pillWidth = textPaint.measureText(pillText);
+        if (pillWidth > w - 32f) {
+            textPaint.setTextSize(34f * (w - 32f) / pillWidth);
+        }
         canvas.drawRoundRect(new RectF(4f, 4f, w - 4f, h * 0.52f), 24f, 24f, pillPaint);
         canvas.drawText(pillText, w / 2f, h * 0.36f, textPaint);
         if (advice.pvLine != null && !advice.pvLine.isEmpty()) {

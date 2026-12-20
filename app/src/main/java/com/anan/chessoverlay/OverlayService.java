@@ -115,6 +115,8 @@ public class OverlayService extends Service {
     private int screenH = 2400;
     private int screenDpi = 420;
     private float[] lastCorners = null;
+    private int stableDetectCount = 0;
+    private boolean autoLockPending = false;
     private String lastBestMove = "";
 
     private final Runnable scanLoopRunnable = new Runnable() {
@@ -545,20 +547,7 @@ public class OverlayService extends Service {
                 statusTextView.setText("Aktifkan Scan Live dulu dari aplikasi.");
                 return;
             }
-            Bitmap snap = acquireSingleBitmap();
-            if (snap != null) {
-                BoardScanner.DetectionResult res = scanner.scanFrame(snap, screenW, screenH);
-                snap.recycle();
-                if (res != null) {
-                    scanner.calibrateStartPosition(res);
-                    lastCorners = res.screenCorners;
-                    panelBoardView.setFlipped(!res.bottomIsWhite);
-                    statusTextView.setText("Papan terkunci (" + (res.bottomIsWhite ? "Putih" : "Hitam") + " di bawah).");
-                    setMode(OverlayMode.AR_PLAYING);
-                } else {
-                    statusTextView.setText("Papan belum terdeteksi di frame ini.");
-                }
-            }
+            lockBoardNow();
         });
 
         return root;
@@ -671,6 +660,10 @@ public class OverlayService extends Service {
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 imageReader.getSurface(), null, mainHandler
         );
+        scanner.resetAll();
+        stableDetectCount = 0;
+        autoLockPending = false;
+        lastCorners = null;
         scanRunning = true;
         mainHandler.removeCallbacks(scanLoopRunnable);
         mainHandler.postDelayed(scanLoopRunnable, SCAN_INTERVAL_MS);
@@ -728,11 +721,26 @@ public class OverlayService extends Service {
         if (bmp == null) return;
         try {
             BoardScanner.DetectionResult det = scanner.scanFrame(bmp, screenW, screenH);
-            if (det == null) return;
+            if (det == null) {
+                stableDetectCount = 0;
+                if (!scanner.isCalibrated() && statusTextView != null) {
+                    statusTextView.setText("Papan belum terdeteksi, mencari...");
+                }
+                return;
+            }
 
             lastCorners = det.screenCorners;
             if (!scanner.isCalibrated()) {
                 panelBoardView.setFlipped(!det.bottomIsWhite);
+                statusTextView.setText("Papan terdeteksi (" + (det.bottomIsWhite ? "Putih" : "Hitam")
+                        + " di bawah), mengunci...");
+                // Panel menutupi sebagian papan di frame tangkapan, jadi
+                // kunci otomatis setelah deteksi stabil: panel disembunyikan
+                // dulu, baru frame bersih dipakai sebagai baseline.
+                if (++stableDetectCount >= 3 && !autoLockPending) {
+                    autoLockPending = true;
+                    mainHandler.post(this::lockBoardNow);
+                }
             }
             arHintView.updateBoardCorners(lastCorners);
 
@@ -747,6 +755,44 @@ public class OverlayService extends Service {
         } finally {
             bmp.recycle();
         }
+    }
+
+    /**
+     * Sembunyikan panel dulu (agar tidak menutupi papan di frame tangkapan),
+     * tunggu frame bersih, lalu kunci sudut papan + baseline signature.
+     */
+    private void lockBoardNow() {
+        if (!scanRunning) {
+            autoLockPending = false;
+            if (statusTextView != null) {
+                statusTextView.setText("Aktifkan Scan Live dulu dari aplikasi.");
+            }
+            return;
+        }
+        setMode(OverlayMode.AR_PLAYING);
+        mainHandler.postDelayed(() -> {
+            autoLockPending = false;
+            Bitmap snap = acquireSingleBitmap();
+            BoardScanner.DetectionResult res = snap == null ? null
+                    : scanner.scanFrame(snap, screenW, screenH);
+            if (snap != null) snap.recycle();
+            if (res != null) {
+                scanner.calibrateStartPosition(res);
+                stableDetectCount = 0;
+                lastCorners = res.screenCorners;
+                panelBoardView.setFlipped(!res.bottomIsWhite);
+                statusTextView.setText("Papan terkunci (" + (res.bottomIsWhite ? "Putih" : "Hitam")
+                        + " di bawah). Main saja, saran pink mengikuti.");
+                arHintView.updateBoardCorners(lastCorners);
+                if (!lastBestMove.isEmpty()) {
+                    arHintView.updateHint(lastCorners, lastBestMove, !panelBoardView.isFlipped());
+                }
+                analyzeCurrentPosition();
+            } else {
+                statusTextView.setText("Papan belum terdeteksi, panel dibuka lagi.");
+                setMode(OverlayMode.PANEL_CONFIG);
+            }
+        }, 800);
     }
 
     /** Sinkronkan BoardState (cermin) dari posisi ChessGame saat ini. */

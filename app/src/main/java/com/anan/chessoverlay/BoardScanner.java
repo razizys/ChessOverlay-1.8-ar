@@ -39,6 +39,13 @@ public class BoardScanner {
     private float refTopRowMean = 0f;
     private float refBottomRowMean = 0f;
 
+    /** Lupakan kunci sudut + kalibrasi (sesi scan baru). */
+    public void resetAll() {
+        lockedCorners = null;
+        calibrated = false;
+        resetTracking();
+    }
+
     public void resetTracking() {
         stableRefSig = null;
         pendingSig = null;
@@ -126,89 +133,138 @@ public class BoardScanner {
             }
         }
 
-        // Hitung energi gradien horizontal & vertikal per baris/kolom
-        float[] rowEdge = new float[sh];
-        float[] colEdge = new float[sw];
-        for (int y = 1; y < sh - 1; y++) {
-            int rowOff = y * sw;
-            for (int x = 1; x < sw - 1; x++) {
-                int idx = rowOff + x;
-                if (isPinkOverlay[idx]) continue;
-                float gx = Math.abs(gray[idx + 1] - gray[idx - 1]);
-                float gy = Math.abs(gray[idx + sw] - gray[idx - sw]);
-                if (gx > 18f) rowEdge[y] += 1f;
-                if (gy > 18f) colEdge[x] += 1f;
-            }
-        }
-
-        // Cari pita vertikal papan utama (paling aktif secara tepi kotak-kotak)
-        float maxRow = 0f;
-        for (float v : rowEdge) if (v > maxRow) maxRow = v;
-        if (maxRow < 12f) return null;
-
-        float rowThr = maxRow * 0.34f;
-        int bestTop = -1, bestBot = -1, curStart = -1;
+        // Cari papan persegi dengan kontras pola catur terkuat.
+        // (Cara lama mencari pita tepi kontinu selalu gagal: tepi papan
+        // hanya ada di garis grid, bukan pita penuh.)
+        double[] integral = new double[(sw + 1) * (sh + 1)];
         for (int y = 0; y < sh; y++) {
-            if (rowEdge[y] >= rowThr) {
-                if (curStart < 0) curStart = y;
-            } else if (curStart >= 0) {
-                if (y - curStart > bestBot - bestTop) {
-                    bestTop = curStart;
-                    bestBot = y - 1;
-                }
-                curStart = -1;
+            double rowSum = 0;
+            for (int x = 0; x < sw; x++) {
+                rowSum += gray[y * sw + x];
+                integral[(y + 1) * (sw + 1) + x + 1] =
+                        integral[y * (sw + 1) + x + 1] + rowSum;
             }
         }
-        if (curStart >= 0 && sh - curStart > bestBot - bestTop) {
-            bestTop = curStart;
-            bestBot = sh - 1;
+        float bestScore = -1f;
+        int bestLeft = -1, bestTop = -1, bestSize = -1;
+        int minSize = (int) (sw * 0.78f);
+        for (int size = minSize; size <= sw; size += 3) {
+            for (int left = 0; left + size <= sw; left += 3) {
+                for (int top = 0; top + size <= sh; top += 3) {
+                    float score = checkerContrast(integral, sw, left, top, size)
+                            * (float) Math.sqrt((double) size / sw);
+                    if (score > bestScore) {
+                        bestScore = score; bestLeft = left; bestTop = top; bestSize = size;
+                    }
+                }
+            }
         }
-        if (bestBot - bestTop < sh * 0.18f) return null;
-
-        // Perbaiki batas kiri-kanan di baris ATAS dan baris BAWAH secara terpisah
-        // agar papan 3D miring/trapesium terdeteksi dengan benar!
-        int bandH = Math.max(8, (bestBot - bestTop) / 5);
-        int[] topLR = findHorizontalSpan(gray, isPinkOverlay, sw, sh, bestTop, bestTop + bandH);
-        int[] botLR = findHorizontalSpan(gray, isPinkOverlay, sw, sh, bestBot - bandH, bestBot);
-        if (topLR == null || botLR == null) {
-            return null;
+        if (bestSize < 0 || bestScore < 30f) return null;
+        // Haluskan di sekitar kandidat terbaik.
+        for (int size = Math.max(minSize, bestSize - 3); size <= Math.min(sw, bestSize + 3); size++) {
+            for (int left = Math.max(0, bestLeft - 3); left <= Math.min(sw - size, bestLeft + 3); left++) {
+                for (int top = Math.max(0, bestTop - 3); top <= Math.min(sh - size, bestTop + 3); top++) {
+                    float score = checkerContrast(integral, sw, left, top, size)
+                            * (float) Math.sqrt((double) size / sw);
+                    if (score > bestScore) {
+                        bestScore = score; bestLeft = left; bestTop = top; bestSize = size;
+                    }
+                }
+            }
         }
 
-        float topW = topLR[1] - topLR[0];
-        float botW = botLR[1] - botLR[0];
-        float hSpan = bestBot - bestTop;
-        if (botW < sw * 0.35f || topW < sw * 0.25f) return null;
-        if (hSpan < Math.min(topW, botW) * 0.55f || hSpan > Math.max(topW, botW) * 1.45f) return null;
+        // Petakan ke koordinat frame, lalu sejajarkan ke garis grid asli
+        // memakai energi tepi (akurasi sudut untuk panah + signature).
+        float fx = (float) fw / sw;
+        float fy = (float) fh / sh;
+        int[] refined = refineToGrid(frame, Math.round(bestLeft * fx),
+                Math.round(bestTop * fy), Math.round(bestSize * fx));
+        int fLeft = refined[0], fTop = refined[1], fSize = refined[2];
 
-        float[] candSmall = new float[]{
-                topLR[0], bestTop,
-                topLR[1], bestTop,
-                botLR[1], bestBot,
-                botLR[0], bestBot
-        };
-
-        // Skor pola papan catur 8x8 (alternasi terang-gelap)
-        float checkerScore = evaluateCheckerboard(gray, sw, sh, candSmall);
-        if (checkerScore < 0.28f) return null;
-
-        float invX = (float) originalScreenW / sw;
-        float invY = (float) originalScreenH / sh;
+        float invX = (float) originalScreenW / fw;
+        float invY = (float) originalScreenH / fh;
         float[] screenCorners = new float[]{
-                candSmall[0] * invX, candSmall[1] * invY,
-                candSmall[2] * invX, candSmall[3] * invY,
-                candSmall[4] * invX, candSmall[5] * invY,
-                candSmall[6] * invX, candSmall[7] * invY
+                fLeft * invX, fTop * invY,
+                (fLeft + fSize) * invX, fTop * invY,
+                (fLeft + fSize) * invX, (fTop + fSize) * invY,
+                fLeft * invX, (fTop + fSize) * invY
         };
-
         float[] frameCorners = new float[]{
-                candSmall[0] * ((float) fw / sw), candSmall[1] * ((float) fh / sh),
-                candSmall[2] * ((float) fw / sw), candSmall[3] * ((float) fh / sh),
-                candSmall[4] * ((float) fw / sw), candSmall[5] * ((float) fh / sh),
-                candSmall[6] * ((float) fw / sw), candSmall[7] * ((float) fh / sh)
+                fLeft, fTop, fLeft + fSize, fTop,
+                fLeft + fSize, fTop + fSize, fLeft, fTop + fSize
         };
         float[] sig = sampleBoardSignature(frame, frameCorners);
         boolean bottomWhite = estimateBottomIsWhite(sig);
-        return new DetectionResult(screenCorners, checkerScore, bottomWhite, sig);
+        return new DetectionResult(screenCorners, Math.min(1f, bestScore / 90f), bottomWhite, sig);
+    }
+
+    /** Selisih rata-rata luminansi petak terang vs gelap (pola catur). */
+    private static float checkerContrast(double[] integral, int sw,
+                                         int left, int top, int size) {
+        float sq = size / 8f;
+        double light = 0, dark = 0;
+        for (int r = 0; r < 8; r++) {
+            for (int c = 0; c < 8; c++) {
+                int x0 = (int) (left + (c + 0.25f) * sq);
+                int x1 = Math.max(x0 + 1, (int) (left + (c + 0.75f) * sq));
+                int y0 = (int) (top + (r + 0.25f) * sq);
+                int y1 = Math.max(y0 + 1, (int) (top + (r + 0.75f) * sq));
+                double sum = integral[y1 * (sw + 1) + x1] - integral[y0 * (sw + 1) + x1]
+                        - integral[y1 * (sw + 1) + x0] + integral[y0 * (sw + 1) + x0];
+                double mean = sum / ((x1 - x0) * (y1 - y0));
+                if ((r + c) % 2 == 0) light += mean; else dark += mean;
+            }
+        }
+        return (float) ((light - dark) / 32.0);
+    }
+
+    /** Geser/ubah ukuran kandidat agar 9 garis grid menempel ke tepi petak. */
+    private static int[] refineToGrid(Bitmap frame, int left0, int top0, int size0) {
+        int fw = frame.getWidth(), fh = frame.getHeight();
+        int[] px = new int[fw * fh];
+        frame.getPixels(px, 0, fw, 0, 0, fw, fh);
+        float[] gray = new float[fw * fh];
+        for (int i = 0; i < px.length; i++) {
+            int r = Color.red(px[i]), g = Color.green(px[i]), b = Color.blue(px[i]);
+            gray[i] = (r > 205 && g < 115 && b > 85) ? 128f
+                    : 0.299f * r + 0.587f * g + 0.114f * b;
+        }
+        int range = Math.max(6, size0 / 25);
+        int bestL = left0, bestT = top0, bestS = size0;
+        double bestScore = -1;
+        for (int size = Math.max(80, size0 - range); size <= size0 + range; size += 2) {
+            for (int left = Math.max(0, left0 - range); left <= Math.min(fw - size, left0 + range); left += 2) {
+                for (int top = Math.max(0, top0 - range); top <= Math.min(fh - size, top0 + range); top += 2) {
+                    double score = gridEdgeScore(gray, fw, fh, left, top, size);
+                    if (score > bestScore) {
+                        bestScore = score; bestL = left; bestT = top; bestS = size;
+                    }
+                }
+            }
+        }
+        return new int[]{bestL, bestT, bestS};
+    }
+
+    private static double gridEdgeScore(float[] gray, int fw, int fh,
+                                        int left, int top, int size) {
+        float sq = size / 8f;
+        double score = 0;
+        int step = Math.max(2, size / 120);
+        for (int i = 0; i <= 8; i++) {
+            int x = Math.min(fw - 2, Math.max(1, Math.round(left + i * sq)));
+            int y = Math.min(fh - 2, Math.max(1, Math.round(top + i * sq)));
+            double vSum = 0, hSum = 0;
+            int cnt = 0;
+            for (int yy = top; yy < top + size; yy += step) {
+                vSum += Math.abs(gray[yy * fw + x + 1] - gray[yy * fw + x - 1]);
+                cnt++;
+            }
+            for (int xx = left; xx < left + size; xx += step) {
+                hSum += Math.abs(gray[(y + 1) * fw + xx] - gray[(y - 1) * fw + xx]);
+            }
+            score += (vSum + hSum) / Math.max(1, cnt);
+        }
+        return score;
     }
 
     private static int[] findHorizontalSpan(float[] gray, boolean[] pink, int sw, int sh, int y0, int y1) {
