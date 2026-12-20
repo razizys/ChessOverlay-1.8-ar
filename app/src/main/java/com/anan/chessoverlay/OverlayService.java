@@ -117,6 +117,8 @@ public class OverlayService extends Service {
     private float[] lastCorners = null;
     private int stableDetectCount = 0;
     private boolean autoLockPending = false;
+    private String pendingClassifiedFen = null;
+    private int classifiedStableCount = 0;
     private String lastBestMove = "";
 
     private final Runnable scanLoopRunnable = new Runnable() {
@@ -147,6 +149,7 @@ public class OverlayService extends Service {
         super.onCreate();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        scanner.deserializeTemplates(prefs.getString("piece_templates_v1", ""));
         readDisplayMetrics();
         createNotificationChannel();
 
@@ -744,7 +747,45 @@ public class OverlayService extends Service {
             }
             arHintView.updateBoardCorners(lastCorners);
 
-            String detectedMove = scanner.detectConfirmedMove(det.cellSignature, game, !panelBoardView.isFlipped());
+            boolean bottomWhite = !panelBoardView.isFlipped();
+            String detectedMove = scanner.detectConfirmedMove(det.cellSignature, game, bottomWhite);
+            if (detectedMove == null && scanner.matchesGame(det.cellSignature, game, bottomWhite)) {
+                // Posisi layar = panel: pelajari template jenis bidak dari
+                // frame ini (seperti folder black/white di repo OpenCV).
+                if (scanner.learnTemplates(det.cellPatches, game, bottomWhite)) {
+                    prefs.edit().putString("piece_templates_v1", scanner.serializeTemplates()).apply();
+                }
+                pendingClassifiedFen = null;
+                classifiedStableCount = 0;
+            } else if (detectedMove == null) {
+                // Panel tertinggal >2 langkah / scan mulai di tengah partai:
+                // kenali jenis tiap bidak, lalu sinkronkan posisi langsung.
+                char[] classified = scanner.classifyBoard(det.cellSignature, det.cellPatches, bottomWhite);
+                if (classified != null) {
+                    String fen = BoardScanner.boardToFen(classified, game.getSideToMove());
+                    String boardPart = fen.substring(0, fen.indexOf(' '));
+                    String gameBoardPart = game.toFen().substring(0, game.toFen().indexOf(' '));
+                    if (!boardPart.equals(gameBoardPart)) {
+                        if (fen.equals(pendingClassifiedFen)) {
+                            if (++classifiedStableCount >= 3) {
+                                try {
+                                    game.loadFen(fen);
+                                    panelBoardView.invalidate();
+                                    statusTextView.setText("Posisi dikenali dari jenis bidak, panel tersinkron. "
+                                            + game.statusSummary());
+                                    analyzeCurrentPosition();
+                                } catch (Exception ignored) {
+                                }
+                                pendingClassifiedFen = null;
+                                classifiedStableCount = 0;
+                            }
+                        } else {
+                            pendingClassifiedFen = fen;
+                            classifiedStableCount = 1;
+                        }
+                    }
+                }
+            }
             if (detectedMove != null && game.makeMoveUci(detectedMove)) {
                 panelBoardView.invalidate();
                 statusTextView.setText("Terbaca: " + detectedMove + " • " + game.statusSummary());

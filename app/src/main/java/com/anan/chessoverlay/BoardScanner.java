@@ -19,13 +19,15 @@ public class BoardScanner {
         public final float confidence;
         public final boolean bottomIsWhite;
         public final float[] cellSignature; // 64 nilai kecerahan + 64 energi tepi (total 128)
+        public final float[][] cellPatches; // 64 patch 12x12 ternormalisasi untuk template matching bidak
 
         public DetectionResult(float[] screenCorners, float confidence,
-                               boolean bottomIsWhite, float[] cellSignature) {
+                               boolean bottomIsWhite, float[] cellSignature, float[][] cellPatches) {
             this.screenCorners = screenCorners;
             this.confidence = confidence;
             this.bottomIsWhite = bottomIsWhite;
             this.cellSignature = cellSignature;
+            this.cellPatches = cellPatches;
         }
     }
 
@@ -110,7 +112,8 @@ public class BoardScanner {
             }
             float[] sig = sampleBoardSignature(frame, scaledCorners);
             boolean bottomWhite = estimateBottomIsWhite(sig);
-            return new DetectionResult(lockedCorners.clone(), 1.0f, bottomWhite, sig);
+            return new DetectionResult(lockedCorners.clone(), 1.0f, bottomWhite, sig,
+                    sampleBoardPatches(frame, scaledCorners));
         }
 
         // Downscale ke lebar ~240 px untuk deteksi papan cepat
@@ -199,7 +202,8 @@ public class BoardScanner {
         };
         float[] sig = sampleBoardSignature(frame, frameCorners);
         boolean bottomWhite = estimateBottomIsWhite(sig);
-        return new DetectionResult(screenCorners, Math.min(1f, bestScore / 90f), bottomWhite, sig);
+        return new DetectionResult(screenCorners, Math.min(1f, bestScore / 90f), bottomWhite, sig,
+                sampleBoardPatches(frame, frameCorners));
     }
 
     /** Selisih rata-rata luminansi petak terang vs gelap (pola catur). */
@@ -398,6 +402,189 @@ public class BoardScanner {
         return sig;
     }
 
+    public static final int PATCH = 12;
+
+    /** Patch luminansi 12x12 per petak, ternormalisasi (rata-rata 0, deviasi 1). */
+    private static float[][] sampleBoardPatches(Bitmap frame, float[] frameCorners) {
+        int fw = frame.getWidth();
+        int fh = frame.getHeight();
+        Matrix m = new Matrix();
+        m.setPolyToPoly(new float[]{0, 0, 8, 0, 8, 8, 0, 8}, 0, frameCorners, 0, 4);
+        float[][] patches = new float[64][PATCH * PATCH];
+        float[] pt = new float[2];
+        for (int row = 0; row < 8; row++) {
+            for (int col = 0; col < 8; col++) {
+                float[] patch = patches[row * 8 + col];
+                float sum = 0f;
+                for (int py = 0; py < PATCH; py++) {
+                    for (int px = 0; px < PATCH; px++) {
+                        pt[0] = col + 0.14f + 0.72f * (px + 0.5f) / PATCH;
+                        pt[1] = row + 0.14f + 0.72f * (py + 0.5f) / PATCH;
+                        m.mapPoints(pt);
+                        int xi = Math.round(pt[0]);
+                        int yi = Math.round(pt[1]);
+                        float lum = 128f;
+                        if (xi >= 0 && xi < fw && yi >= 0 && yi < fh) {
+                            int pix = frame.getPixel(xi, yi);
+                            int r = Color.red(pix), g = Color.green(pix), b = Color.blue(pix);
+                            if (!(r > 205 && g < 115 && b > 85)) {
+                                lum = 0.299f * r + 0.587f * g + 0.114f * b;
+                            }
+                        }
+                        patch[py * PATCH + px] = lum;
+                        sum += lum;
+                    }
+                }
+                float mean = sum / patch.length;
+                float var = 0f;
+                for (float v : patch) var += (v - mean) * (v - mean);
+                float std = (float) Math.sqrt(var / patch.length);
+                for (int i = 0; i < patch.length; i++) {
+                    patch[i] = std > 1f ? (patch[i] - mean) / std : 0f;
+                }
+            }
+        }
+        return patches;
+    }
+
+    // ---- Pengenalan jenis bidak ala template matching (seperti Chess-OpenCV-Cheat) ----
+    // Template tiap jenis+warna bidak dipelajari otomatis dari posisi yang
+    // sudah diketahui panel (mis. posisi awal), lalu tiap frame setiap petak
+    // terisi diklasifikasikan ke jenis bidak terdekat. Template tersimpan
+    // persisten, jadi scan bisa mulai di tengah partai pada tema yang sama.
+    private final java.util.Map<Character, float[]> pieceTemplates = new java.util.HashMap<>();
+    private int templateLearnCount = 0;
+
+    public boolean hasAllPieceTemplates() {
+        return pieceTemplates.size() >= 12;
+    }
+
+    public int templateCount() {
+        return pieceTemplates.size();
+    }
+
+    /** Pelajari/perbarui template dari frame yang posisinya sama dengan panel. */
+    public boolean learnTemplates(float[][] patches, ChessGame game, boolean bottomIsWhite) {
+        if (patches == null) return false;
+        boolean learnedNew = false;
+        for (int screenRow = 0; screenRow < 8; screenRow++) {
+            for (int screenCol = 0; screenCol < 8; screenCol++) {
+                int file = bottomIsWhite ? screenCol : (7 - screenCol);
+                int rank = bottomIsWhite ? (7 - screenRow) : screenRow;
+                char piece = game.getPiece(file, rank);
+                if (piece == 0) continue;
+                float[] patch = patches[screenRow * 8 + screenCol];
+                float[] tpl = pieceTemplates.get(piece);
+                if (tpl == null) {
+                    pieceTemplates.put(piece, patch.clone());
+                    learnedNew = true;
+                } else {
+                    for (int i = 0; i < tpl.length; i++) {
+                        tpl[i] += 0.15f * (patch[i] - tpl[i]);
+                    }
+                }
+            }
+        }
+        templateLearnCount++;
+        return learnedNew;
+    }
+
+    /**
+     * Klasifikasikan seluruh papan: kembalikan char[64] (rank*8+file,
+     * 0 = kosong) atau null jika template belum lengkap / hasil tidak masuk akal.
+     */
+    public char[] classifyBoard(float[] sig, float[][] patches, boolean bottomIsWhite) {
+        if (patches == null || !hasAllPieceTemplates()) return null;
+        boolean[] occ = occupancyOf(sig, bottomIsWhite);
+        char[] board = new char[64];
+        int whiteKings = 0, blackKings = 0, whitePawns = 0, blackPawns = 0, total = 0;
+        for (int screenRow = 0; screenRow < 8; screenRow++) {
+            for (int screenCol = 0; screenCol < 8; screenCol++) {
+                int file = bottomIsWhite ? screenCol : (7 - screenCol);
+                int rank = bottomIsWhite ? (7 - screenRow) : screenRow;
+                int idx = rank * 8 + file;
+                if (!occ[idx]) {
+                    board[idx] = 0;
+                    continue;
+                }
+                float[] patch = patches[screenRow * 8 + screenCol];
+                char best = 0;
+                double bestDist = Double.MAX_VALUE;
+                for (java.util.Map.Entry<Character, float[]> e : pieceTemplates.entrySet()) {
+                    float[] tpl = e.getValue();
+                    double d = 0;
+                    for (int i = 0; i < patch.length; i++) {
+                        double diff = patch[i] - tpl[i];
+                        d += diff * diff;
+                    }
+                    if (d < bestDist) {
+                        bestDist = d;
+                        best = e.getKey();
+                    }
+                }
+                board[idx] = best;
+                total++;
+                if (best == 'K') whiteKings++;
+                else if (best == 'k') blackKings++;
+                else if (best == 'P') whitePawns++;
+                else if (best == 'p') blackPawns++;
+            }
+        }
+        if (whiteKings != 1 || blackKings != 1 || whitePawns > 8 || blackPawns > 8 || total > 32) {
+            return null;
+        }
+        return board;
+    }
+
+    /** FEN dari hasil klasifikasi, giliran ditebak dari skak bila ada. */
+    public static String boardToFen(char[] board, char fallbackTurn) {
+        StringBuilder fen = new StringBuilder();
+        for (int rank = 7; rank >= 0; rank--) {
+            int empty = 0;
+            for (int file = 0; file < 8; file++) {
+                char c = board[rank * 8 + file];
+                if (c == 0) {
+                    empty++;
+                } else {
+                    if (empty > 0) { fen.append(empty); empty = 0; }
+                    fen.append(c);
+                }
+            }
+            if (empty > 0) fen.append(empty);
+            if (rank > 0) fen.append('/');
+        }
+        fen.append(' ').append(fallbackTurn).append(" - - 0 1");
+        return fen.toString();
+    }
+
+    public String serializeTemplates() {
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Map.Entry<Character, float[]> e : pieceTemplates.entrySet()) {
+            sb.append(e.getKey());
+            for (float v : e.getValue()) {
+                sb.append(',').append(Math.round(v * 1000f));
+            }
+            sb.append(';');
+        }
+        return sb.toString();
+    }
+
+    public void deserializeTemplates(String data) {
+        if (data == null || data.isEmpty()) return;
+        try {
+            for (String part : data.split(";")) {
+                if (part.length() < 2) continue;
+                char piece = part.charAt(0);
+                String[] nums = part.substring(2).split(",");
+                if (nums.length != PATCH * PATCH) continue;
+                float[] tpl = new float[PATCH * PATCH];
+                for (int i = 0; i < tpl.length; i++) tpl[i] = Integer.parseInt(nums[i]) / 1000f;
+                pieceTemplates.put(piece, tpl);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     /**
      * Estimasi sisi papan bawah:
      * Membandingkan luminansi 2 baris bawah (index 48..63) vs 2 baris atas (index 0..15).
@@ -556,6 +743,11 @@ public class BoardScanner {
             }
         }
         return occ;
+    }
+
+    /** True jika pola terisi/kosong di layar sama persis dengan posisi panel. */
+    public boolean matchesGame(float[] sig, ChessGame game, boolean bottomIsWhite) {
+        return occupancyMismatch(game, occupancyOf(sig, bottomIsWhite)) == 0;
     }
 
     private static int occupancyMismatch(ChessGame game, boolean[] observed) {
