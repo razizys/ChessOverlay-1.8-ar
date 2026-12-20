@@ -19,6 +19,9 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Generate Gradle Wrapper
+        run: gradle wrapper || true
+
       - name: Build Debug APK
         run: chmod +x gradlew && ./gradlew assembleDebug
 
