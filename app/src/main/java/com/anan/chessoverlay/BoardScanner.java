@@ -33,6 +33,8 @@ public class BoardScanner {
     private float[] stableRefSig = null;
     private float[] pendingSig = null;
     private int pendingStableCount = 0;
+    private boolean[] pendingOccupancy = null;
+    private int occupancyStableCount = 0;
 
     // Kalibrasi rata-rata warna petak kosong/putih/hitam (opsional dari posisi awal)
     private boolean calibrated = false;
@@ -50,6 +52,8 @@ public class BoardScanner {
         stableRefSig = null;
         pendingSig = null;
         pendingStableCount = 0;
+        pendingOccupancy = null;
+        occupancyStableCount = 0;
     }
 
     public void setManualCorners(float[] corners) {
@@ -420,6 +424,33 @@ public class BoardScanner {
     public String detectConfirmedMove(float[] currentSig, ChessGame game, boolean bottomIsWhite) {
         if (currentSig == null || currentSig.length != 128) return null;
 
+        // --- Pelacakan realtime ala klasifikasi papan (bukan cuma diff) ---
+        // Setiap frame, pola petak terisi/kosong di layar dicocokkan dengan
+        // posisi panel. Kalau ada langkah yang terlewat (mis. tertutup
+        // highlight pink), pencarian 1-2 langkah legal di bawah ini
+        // menyinkronkan panel kembali, tidak macet selamanya.
+        boolean[] observed = occupancyOf(currentSig, bottomIsWhite);
+        if (pendingOccupancy == null || !java.util.Arrays.equals(observed, pendingOccupancy)) {
+            pendingOccupancy = observed;
+            occupancyStableCount = 1;
+            return null;
+        }
+        if (++occupancyStableCount < 2) return null;
+
+        int mismatchNow = occupancyMismatch(game, observed);
+        if (mismatchNow == 0) {
+            stableRefSig = currentSig.clone();
+            return null;
+        }
+        String resync = findResyncMove(game, observed);
+        if (resync != null) {
+            stableRefSig = currentSig.clone();
+            pendingSig = null;
+            pendingStableCount = 0;
+            return resync;
+        }
+        // Pola belum cocok dengan 1-2 langkah legal: lanjut ke diff lama.
+
         if (stableRefSig == null) {
             stableRefSig = currentSig.clone();
             pendingSig = null;
@@ -511,6 +542,58 @@ public class BoardScanner {
             return bestMove.toUci();
         }
         return null;
+    }
+
+    /** Petak terisi jika deviasi luminansi tinggi (ada bidak), indeks rank*8+file. */
+    private static boolean[] occupancyOf(float[] sig, boolean bottomIsWhite) {
+        boolean[] occ = new boolean[64];
+        for (int screenRow = 0; screenRow < 8; screenRow++) {
+            for (int screenCol = 0; screenCol < 8; screenCol++) {
+                int sIdx = screenRow * 8 + screenCol;
+                int file = bottomIsWhite ? screenCol : (7 - screenCol);
+                int rank = bottomIsWhite ? (7 - screenRow) : screenRow;
+                occ[rank * 8 + file] = sig[64 + sIdx] > 20f;
+            }
+        }
+        return occ;
+    }
+
+    private static int occupancyMismatch(ChessGame game, boolean[] observed) {
+        int mismatch = 0;
+        for (int rank = 0; rank < 8; rank++) {
+            for (int file = 0; file < 8; file++) {
+                boolean occupied = game.getPiece(file, rank) != 0;
+                if (occupied != observed[rank * 8 + file]) mismatch++;
+            }
+        }
+        return mismatch;
+    }
+
+    /**
+     * Cari langkah legal pertama yang membuat pola terisi panel sama
+     * dengan papan asli, boleh tertinggal sampai 2 langkah (kamu + bot).
+     */
+    private static String findResyncMove(ChessGame game, boolean[] observed) {
+        int bestMismatch = Integer.MAX_VALUE;
+        String bestMove = null;
+        for (ChessGame.Move m1 : game.generateLegalMoves()) {
+            ChessGame after1 = game.copy();
+            if (!after1.makeMoveUci(m1.toUci())) continue;
+            int mm1 = occupancyMismatch(after1, observed);
+            if (mm1 < bestMismatch) {
+                bestMismatch = mm1;
+                bestMove = m1.toUci();
+            }
+            if (mm1 == 0) return bestMove;
+            for (ChessGame.Move m2 : after1.generateLegalMoves()) {
+                ChessGame after2 = after1.copy();
+                if (!after2.makeMoveUci(m2.toUci())) continue;
+                int mm2 = occupancyMismatch(after2, observed);
+                if (mm2 == 0) return m1.toUci();
+            }
+        }
+        // Toleransi 1 petak salah baca (mis. tertutup chip/highlight).
+        return bestMismatch <= 1 ? bestMove : null;
     }
 
     private static float meanDiff(float[] a, float[] b) {

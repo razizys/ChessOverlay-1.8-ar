@@ -40,10 +40,10 @@ public class ArHintOverlayView extends View {
         setBackgroundColor(Color.TRANSPARENT);
 
         fromFillPaint.setStyle(Paint.Style.FILL);
-        fromFillPaint.setColor(Color.argb(105, 255, 64, 129));
+        fromFillPaint.setColor(Color.argb(28, 255, 64, 129));
 
         toFillPaint.setStyle(Paint.Style.FILL);
-        toFillPaint.setColor(Color.argb(135, 255, 20, 147));
+        toFillPaint.setColor(Color.argb(28, 255, 20, 147));
 
         glowPaint.setStyle(Paint.Style.STROKE);
         glowPaint.setStrokeWidth(14f);

@@ -346,9 +346,9 @@ public class OverlayService extends Service {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT
         );
-        chipParams.gravity = Gravity.CENTER_VERTICAL | Gravity.END;
-        chipParams.x = 0;
-        chipParams.y = 0;
+        chipParams.gravity = Gravity.TOP | Gravity.END;
+        chipParams.x = Ui.dp(this, 8);
+        chipParams.y = Ui.dp(this, 150);
     }
 
     private LinearLayout buildControlPanel() {
