@@ -17,7 +17,7 @@ import java.util.regex.Pattern;
 /**
  * Wrapper UCI Stockfish 19 native dari nativeLibraryDir/libstockfish.so.
  * Semua nilai centipawn/mate otomatis dinormalisasi ke sudut pandang Putih.
- * Engine restart otomatis jika stream mati; tidak ada fallback ilegal.
+ * Dilengkapi staleBestmovePending untuk membuang hasil pencarian lama yang basi.
  */
 public class EngineClient {
     public interface Listener {
@@ -52,7 +52,6 @@ public class EngineClient {
     private volatile int activeDepth = 20;
     private volatile int restartCount = 0;
     private volatile boolean intentionalShutdown = false;
-    private volatile boolean lastSearchCompleted = false;
     private volatile boolean searchInFlight = false;
     private volatile boolean staleBestmovePending = false;
 
@@ -82,7 +81,6 @@ public class EngineClient {
                     .start();
             stdin = new BufferedWriter(new OutputStreamWriter(process.getOutputStream()));
             running = true;
-            lastSearchCompleted = false;
             searchInFlight = false;
             staleBestmovePending = false;
             lastPvMove = "";
@@ -105,8 +103,7 @@ public class EngineClient {
 
     public synchronized void analyzeFen(String fen, char sideToMove, int depth) {
         if (!running) start();
-        if (fen == null || fen.isEmpty()) return;
-        if (!running) return; // Still not running, skip
+        if (fen == null || fen.isEmpty() || !running) return;
 
         activeEpoch++;
         activeFen = fen;
@@ -115,11 +112,10 @@ public class EngineClient {
         lastPvMove = "";
         lastPvLine = java.util.Collections.emptyList();
         lastEvalText = "";
-        lastSearchCompleted = false;
-        // Search lama yang belum selesai akan mengeluarkan bestmove basi;
-        // tandai agar bestmove + info berikutnya dibuang, bukan ditampilkan.
-        if (searchInFlight) staleBestmovePending = true;
-        sendRaw("stop");
+        if (searchInFlight) {
+            staleBestmovePending = true;
+            sendRaw("stop");
+        }
         sendRaw("position fen " + fen);
         searchInFlight = true;
         sendRaw("go depth " + Math.max(8, Math.min(24, depth)));
@@ -128,8 +124,10 @@ public class EngineClient {
     public synchronized void stopSearch() {
         if (!running) return;
         activeEpoch++;
-        lastSearchCompleted = false;
-        sendRaw("stop");
+        if (searchInFlight) {
+            staleBestmovePending = true;
+            sendRaw("stop");
+        }
     }
 
     public synchronized void shutdown() {
@@ -181,7 +179,6 @@ public class EngineClient {
                 start();
             }
             if (!activeFen.isEmpty() && running) {
-                // Re-analyze after restart
                 analyzeFen(activeFen, currentSideToMove, activeDepth);
             }
         }, 500);
@@ -195,7 +192,8 @@ public class EngineClient {
                     ready = true;
                     restartCount = 0;
                     mainHandler.post(listener::onReady);
-                } else if (line.startsWith("info ") && line.contains(" score ") && !staleBestmovePending) {
+                } else if (line.startsWith("info ") && line.contains(" score ")) {
+                    if (staleBestmovePending) continue;
                     int depth = parseDepth(line);
                     java.util.List<String> pvLine = parsePvLine(line);
                     if (!pvLine.isEmpty()) {
@@ -221,7 +219,6 @@ public class EngineClient {
                         continue;
                     }
                     searchInFlight = false;
-                    lastSearchCompleted = true;
                     String[] parts = line.split("\\s+");
                     if (parts.length >= 2 && !parts[1].equals("(none)")) {
                         final String bm = parts[1];
@@ -251,7 +248,6 @@ public class EngineClient {
             }
         }
         if (running && !intentionalShutdown) {
-            // Process died unexpectedly
             restartEngine();
         }
     }
@@ -274,10 +270,6 @@ public class EngineClient {
         return java.util.Arrays.asList(m.group(1).trim().split("\\s+"));
     }
 
-    /**
-     * Format ringkas sesuai spesifikasi:
-     *   "Eval +0.20 (Putih) Depth 20"
-     */
     public static String formatEval(String infoLine, char sideToMove) {
         int depth = parseDepth(infoLine);
         if (depth <= 0) return "";

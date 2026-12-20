@@ -11,7 +11,7 @@ import java.util.List;
  * 1. Melewati piksel neon pink milik AR overlay (mencegah self-capture feedback loop).
  * 2. Mendeteksi area papan 8x8 otomatis dan menyempurnakan 4 sudut trapesium (2D maupun 3D miring).
  * 3. Membedakan sisi Putih/Hitam di bawah secara otomatis.
- * 4. Debounce 2 frame stabil berturut-turut dan mencocokkan diff 64 petak dengan langkah legal ChessGame.
+ * 4. Debounce frame stabil berturut-turut dan mencocokkan occupancy + diff dengan langkah legal ChessGame.
  */
 public class BoardScanner {
     public static final class DetectionResult {
@@ -19,7 +19,7 @@ public class BoardScanner {
         public final float confidence;
         public final boolean bottomIsWhite;
         public final float[] cellSignature; // 64 nilai kecerahan + 64 energi tepi (total 128)
-        public final float[][] cellPatches; // 64 patch 12x12 ternormalisasi untuk template matching bidak
+        public final float[][] cellPatches; // 64 patch 12x12 ternormalisasi + 1 brightness (145 nilai)
 
         public DetectionResult(float[] screenCorners, float confidence,
                                boolean bottomIsWhite, float[] cellSignature, float[][] cellPatches) {
@@ -31,6 +31,9 @@ public class BoardScanner {
         }
     }
 
+    public static final int PATCH = 12;
+    private static final float OCCUPANCY_STD_THRESHOLD = 20f;
+
     private float[] lockedCorners = null;
     private float[] stableRefSig = null;
     private float[] pendingSig = null;
@@ -38,12 +41,13 @@ public class BoardScanner {
     private boolean[] pendingOccupancy = null;
     private int occupancyStableCount = 0;
 
-    // Kalibrasi rata-rata warna petak kosong/putih/hitam (opsional dari posisi awal)
     private boolean calibrated = false;
     private float refTopRowMean = 0f;
     private float refBottomRowMean = 0f;
 
-    /** Lupakan kunci sudut + kalibrasi (sesi scan baru). */
+    private final java.util.List<java.util.Map<Character, float[]>> templateSets =
+            new java.util.ArrayList<>();
+
     public void resetAll() {
         lockedCorners = null;
         calibrated = false;
@@ -76,6 +80,8 @@ public class BoardScanner {
         stableRefSig = res.cellSignature.clone();
         pendingSig = null;
         pendingStableCount = 0;
+        pendingOccupancy = null;
+        occupancyStableCount = 0;
         float topMean = 0f;
         float botMean = 0f;
         for (int c = 0; c < 8; c++) {
@@ -91,17 +97,17 @@ public class BoardScanner {
         return calibrated;
     }
 
-    /**
-     * Memindai 1 frame layar untuk menemukan papan catur (2D atau 3D perspektif ringan).
-     * Mengembalikan null jika belum menemukan grid 8x8 yang meyakinkan.
-     */
+    private static boolean isPinkArPixel(int r, int g, int b) {
+        // Mask lebih ketat untuk neon pink AR overlay (alpha <= 0.8 di atas berbagai warna papan)
+        return r > 190 && g < 125 && b > 75 && (r - g) > 85;
+    }
+
     public DetectionResult scanFrame(Bitmap frame, int originalScreenW, int originalScreenH) {
         if (frame == null || frame.isRecycled()) return null;
         int fw = frame.getWidth();
         int fh = frame.getHeight();
         if (fw < 80 || fh < 80) return null;
 
-        // Jika sudah terkunci, langsung ekstrak signature dari 4 sudut tersebut (sangat cepat!)
         if (lockedCorners != null) {
             float[] scaledCorners = new float[8];
             float sx = (float) fw / originalScreenW;
@@ -116,7 +122,6 @@ public class BoardScanner {
                     sampleBoardPatches(frame, scaledCorners));
         }
 
-        // Downscale ke lebar ~240 px untuk deteksi papan cepat
         int sw = Math.min(240, fw);
         int sh = Math.max(80, Math.round(fh * (sw / (float) fw)));
         Bitmap small = Bitmap.createScaledBitmap(frame, sw, sh, true);
@@ -125,22 +130,18 @@ public class BoardScanner {
         if (small != frame) small.recycle();
 
         float[] gray = new float[sw * sh];
-        boolean[] isPinkOverlay = new boolean[sw * sh];
         for (int i = 0; i < px.length; i++) {
             int c = px[i];
             int r = Color.red(c);
             int g = Color.green(c);
             int b = Color.blue(c);
-            // Mask piksel pink AR overlay agar tidak merusak deteksi tepi
-            if (r > 205 && g < 115 && b > 85) {
-                isPinkOverlay[i] = true;
+            if (isPinkArPixel(r, g, b)) {
                 gray[i] = 128f;
             } else {
                 gray[i] = 0.299f * r + 0.587f * g + 0.114f * b;
             }
         }
 
-        // Cari papan persegi dengan kontras pola catur terkuat.
         double[] integral = new double[(sw + 1) * (sh + 1)];
         for (int y = 0; y < sh; y++) {
             double rowSum = 0;
@@ -150,6 +151,7 @@ public class BoardScanner {
                         integral[y * (sw + 1) + x + 1] + rowSum;
             }
         }
+
         float bestScore = -1f;
         int bestLeft = -1, bestTop = -1, bestSize = -1;
         int minSize = (int) (sw * 0.78f);
@@ -159,26 +161,31 @@ public class BoardScanner {
                     float score = checkerContrast(integral, sw, left, top, size)
                             * (float) Math.sqrt((double) size / sw);
                     if (score > bestScore) {
-                        bestScore = score; bestLeft = left; bestTop = top; bestSize = size;
+                        bestScore = score;
+                        bestLeft = left;
+                        bestTop = top;
+                        bestSize = size;
                     }
                 }
             }
         }
         if (bestSize < 0 || bestScore < 30f) return null;
-        // Haluskan di sekitar kandidat terbaik.
+
         for (int size = Math.max(minSize, bestSize - 3); size <= Math.min(sw, bestSize + 3); size++) {
             for (int left = Math.max(0, bestLeft - 3); left <= Math.min(sw - size, bestLeft + 3); left++) {
                 for (int top = Math.max(0, bestTop - 3); top <= Math.min(sh - size, bestTop + 3); top++) {
                     float score = checkerContrast(integral, sw, left, top, size)
                             * (float) Math.sqrt((double) size / sw);
                     if (score > bestScore) {
-                        bestScore = score; bestLeft = left; bestTop = top; bestSize = size;
+                        bestScore = score;
+                        bestLeft = left;
+                        bestTop = top;
+                        bestSize = size;
                     }
                 }
             }
         }
 
-        // Petakan ke koordinat frame, lalu sejajarkan ke garis grid asli
         float fx = (float) fw / sw;
         float fy = (float) fh / sh;
         int[] refined = refineToGrid(frame, Math.round(bestLeft * fx),
@@ -203,7 +210,6 @@ public class BoardScanner {
                 sampleBoardPatches(frame, frameCorners));
     }
 
-    /** Selisih rata-rata luminansi petak terang vs gelap (pola catur). */
     private static float checkerContrast(double[] integral, int sw,
                                          int left, int top, int size) {
         float sq = size / 8f;
@@ -217,13 +223,13 @@ public class BoardScanner {
                 double sum = integral[y1 * (sw + 1) + x1] - integral[y0 * (sw + 1) + x1]
                         - integral[y1 * (sw + 1) + x0] + integral[y0 * (sw + 1) + x0];
                 double mean = sum / ((x1 - x0) * (y1 - y0));
-                if ((r + c) % 2 == 0) light += mean; else dark += mean;
+                if ((r + c) % 2 == 0) light += mean;
+                else dark += mean;
             }
         }
         return (float) ((light - dark) / 32.0);
     }
 
-    /** Geser/ubah ukuran kandidat agar 9 garis grid menempel ke tepi petak. */
     private static int[] refineToGrid(Bitmap frame, int left0, int top0, int size0) {
         int fw = frame.getWidth(), fh = frame.getHeight();
         int[] px = new int[fw * fh];
@@ -231,7 +237,7 @@ public class BoardScanner {
         float[] gray = new float[fw * fh];
         for (int i = 0; i < px.length; i++) {
             int r = Color.red(px[i]), g = Color.green(px[i]), b = Color.blue(px[i]);
-            gray[i] = (r > 205 && g < 115 && b > 85) ? 128f
+            gray[i] = isPinkArPixel(r, g, b) ? 128f
                     : 0.299f * r + 0.587f * g + 0.114f * b;
         }
         int range = Math.max(6, size0 / 25);
@@ -242,7 +248,10 @@ public class BoardScanner {
                 for (int top = Math.max(0, top0 - range); top <= Math.min(fh - size, top0 + range); top += 2) {
                     double score = gridEdgeScore(gray, fw, fh, left, top, size);
                     if (score > bestScore) {
-                        bestScore = score; bestL = left; bestT = top; bestS = size;
+                        bestScore = score;
+                        bestL = left;
+                        bestT = top;
+                        bestS = size;
                     }
                 }
             }
@@ -272,86 +281,6 @@ public class BoardScanner {
         return score;
     }
 
-    private static int[] findHorizontalSpan(float[] gray, boolean[] pink, int sw, int sh, int y0, int y1) {
-        y0 = Math.max(1, y0);
-        y1 = Math.min(sh - 2, y1);
-        int left = sw;
-        int right = 0;
-        for (int y = y0; y <= y1; y++) {
-            int rowOff = y * sw;
-            int rowHits = 0;
-            int rowL = sw, rowR = 0;
-            for (int x = 2; x < sw - 2; x++) {
-                int idx = rowOff + x;
-                if (pink[idx]) continue;
-                float diff = Math.abs(gray[idx + 1] - gray[idx - 1]);
-                if (diff > 20f) {
-                    if (x < rowL) rowL = x;
-                    if (x > rowR) rowR = x;
-                    rowHits++;
-                }
-            }
-            if (rowHits >= 6) {
-                if (rowL < left) left = rowL;
-                if (rowR > right) right = rowR;
-            }
-        }
-        if (right <= left + sw * 0.25f) return null;
-        return new int[]{left, right};
-    }
-
-    private static float evaluateCheckerboard(float[] gray, int sw, int sh, float[] corners) {
-        Matrix m = new Matrix();
-        m.setPolyToPoly(new float[]{0, 0, 8, 0, 8, 8, 0, 8}, 0, corners, 0, 4);
-        float[] pt = new float[2];
-        float[] cellMean = new float[64];
-        for (int r = 0; r < 8; r++) {
-            for (int c = 0; c < 8; c++) {
-                float sum = 0f;
-                int cnt = 0;
-                for (float dy = 0.2f; dy <= 0.8f; dy += 0.3f) {
-                    for (float dx = 0.2f; dx <= 0.8f; dx += 0.3f) {
-                        pt[0] = c + dx;
-                        pt[1] = r + dy;
-                        m.mapPoints(pt);
-                        int xi = Math.round(pt[0]);
-                        int yi = Math.round(pt[1]);
-                        if (xi >= 0 && xi < sw && yi >= 0 && yi < sh) {
-                            sum += gray[yi * sw + xi];
-                            cnt++;
-                        }
-                    }
-                }
-                cellMean[r * 8 + c] = cnt > 0 ? sum / cnt : 128f;
-            }
-        }
-        int pairs = 0;
-        int alternating = 0;
-        for (int r = 0; r < 8; r++) {
-            for (int c = 0; c < 7; c++) {
-                float a = cellMean[r * 8 + c];
-                float b = cellMean[r * 8 + c + 1];
-                float delta = Math.abs(a - b);
-                pairs++;
-                if (delta > 16f) alternating++;
-            }
-        }
-        for (int r = 0; r < 7; r++) {
-            for (int c = 0; c < 8; c++) {
-                float a = cellMean[r * 8 + c];
-                float b = cellMean[(r + 1) * 8 + c];
-                float delta = Math.abs(a - b);
-                pairs++;
-                if (delta > 16f) alternating++;
-            }
-        }
-        return pairs == 0 ? 0f : (float) alternating / pairs;
-    }
-
-    /**
-     * Mengambil signature 64 petak (64 rata-rata luminansi + 64 deviasi/energi tepi),
-     * mengabaikan piksel pink neon AR overlay agar langkah tetap terbaca saat saran tampil.
-     */
     private static float[] sampleBoardSignature(Bitmap frame, float[] frameCorners) {
         int fw = frame.getWidth();
         int fh = frame.getHeight();
@@ -375,7 +304,7 @@ public class BoardScanner {
                         if (xi >= 0 && xi < fw && yi >= 0 && yi < fh) {
                             int p = frame.getPixel(xi, yi);
                             int r = Color.red(p), g = Color.green(p), b = Color.blue(p);
-                            if (r > 205 && g < 115 && b > 85) continue; // skip pink AR highlight
+                            if (isPinkArPixel(r, g, b)) continue;
                             float lum = 0.299f * r + 0.587f * g + 0.114f * b;
                             sum += lum;
                             sumSq += lum * lum;
@@ -398,9 +327,6 @@ public class BoardScanner {
         return sig;
     }
 
-    public static final int PATCH = 12;
-
-    /** Patch luminansi 12x12 per petak, ternormalisasi (rata-rata 0, deviasi 1). */
     private static float[][] sampleBoardPatches(Bitmap frame, float[] frameCorners) {
         int fw = frame.getWidth();
         int fh = frame.getHeight();
@@ -423,7 +349,7 @@ public class BoardScanner {
                         if (xi >= 0 && xi < fw && yi >= 0 && yi < fh) {
                             int pix = frame.getPixel(xi, yi);
                             int r = Color.red(pix), g = Color.green(pix), b = Color.blue(pix);
-                            if (!(r > 205 && g < 115 && b > 85)) {
+                            if (!isPinkArPixel(r, g, b)) {
                                 lum = 0.299f * r + 0.587f * g + 0.114f * b;
                             }
                         }
@@ -438,17 +364,11 @@ public class BoardScanner {
                 for (int i = 0; i < PATCH * PATCH; i++) {
                     patch[i] = std > 1f ? (patch[i] - mean) / std : 0f;
                 }
-                // Fitur kecerahan berbobot: membedakan warna bidak (Putih
-                // terang vs Hitam gelap) yang hilang saat normalisasi bentuk.
                 patch[PATCH * PATCH] = (mean - 128f) / 12f;
             }
         }
         return patches;
     }
-
-    // ---- Pengenalan jenis bidak ala template matching ----
-    private final java.util.List<java.util.Map<Character, float[]>> templateSets =
-            new java.util.ArrayList<>();
 
     public boolean hasAllPieceTemplates() {
         for (java.util.Map<Character, float[]> set : templateSets) {
@@ -465,7 +385,6 @@ public class BoardScanner {
         return max;
     }
 
-    /** Rata-rata jarak patch bidak yang diketahui ke template sebuah set. */
     private double knownBoardDistance(java.util.Map<Character, float[]> set,
                                       float[][] patches, ChessGame game, boolean bottomIsWhite) {
         double total = 0;
@@ -491,12 +410,6 @@ public class BoardScanner {
         return count == 0 ? Double.MAX_VALUE : total / count;
     }
 
-    /**
-     * Pelajari/perbarui template dari frame yang posisinya sama dengan panel.
-     * Set yang paling cocok dengan tema saat ini yang diperbarui; tema baru
-     * membuat set baru (maksimal 4 set, yang tertua diganti).
-     * Enhanced: multiple frames averaged per piece for better accuracy.
-     */
     public boolean learnTemplates(float[][] patches, ChessGame game, boolean bottomIsWhite) {
         if (patches == null) return false;
         java.util.Map<Character, float[]> bestSet = null;
@@ -527,7 +440,6 @@ public class BoardScanner {
                     bestSet.put(piece, patch.clone());
                     learnedNew = true;
                 } else {
-                    // Exponential moving average for smoother templates
                     float alpha = 0.15f;
                     for (int i = 0; i < tpl.length; i++) {
                         tpl[i] += alpha * (patch[i] - tpl[i]);
@@ -538,11 +450,6 @@ public class BoardScanner {
         return learnedNew;
     }
 
-    /**
-     * Klasifikasikan seluruh papan memakai set template tema yang paling
-     * cocok. Returns char[64] (rank*8+file, 0 = kosong) or null if invalid.
-     * Enhanced: stricter validation and piece-color consistency checks.
-     */
     public char[] classifyBoard(float[] sig, float[][] patches, boolean bottomIsWhite) {
         if (patches == null || !hasAllPieceTemplates()) return null;
         boolean[] occ = occupancyOf(sig, bottomIsWhite);
@@ -551,6 +458,23 @@ public class BoardScanner {
 
         for (java.util.Map<Character, float[]> set : templateSets) {
             if (set.size() < 12) continue;
+
+            // Hitung ambang kecerahan relatif Putih vs Hitam dari set template tema ini
+            float whiteLumSum = 0f, blackLumSum = 0f;
+            int wCnt = 0, bCnt = 0;
+            for (java.util.Map.Entry<Character, float[]> e : set.entrySet()) {
+                float lum = e.getValue()[PATCH * PATCH];
+                if (Character.isUpperCase(e.getKey())) {
+                    whiteLumSum += lum;
+                    wCnt++;
+                } else {
+                    blackLumSum += lum;
+                    bCnt++;
+                }
+            }
+            float colorMidpoint = (wCnt > 0 && bCnt > 0)
+                    ? ((whiteLumSum / wCnt) + (blackLumSum / bCnt)) * 0.5f : 0f;
+
             char[] board = new char[64];
             int whiteKings = 0, blackKings = 0, whitePawns = 0, blackPawns = 0, total = 0;
             double distSum = 0;
@@ -566,7 +490,7 @@ public class BoardScanner {
                         continue;
                     }
                     float[] patch = patches[screenRow * 8 + screenCol];
-                    float patchBrightness = patch[PATCH * PATCH]; // brightness feature
+                    float patchBrightness = patch[PATCH * PATCH];
 
                     char best = 0;
                     double bestDist = Double.MAX_VALUE;
@@ -583,13 +507,10 @@ public class BoardScanner {
                         }
                     }
 
-                    // Enhanced: color consistency check — brightness feature should match
                     if (best != 0) {
-                        float tplBrightness = set.get(best)[PATCH * PATCH];
                         boolean expectedWhite = Character.isUpperCase(best);
-                        boolean patchLooksWhite = patchBrightness > 0f;
-                        if (expectedWhite != patchLooksWhite && Math.abs(patchBrightness - tplBrightness) > 1.5f) {
-                            // Color mismatch: try the opposite color piece type
+                        boolean patchLooksWhite = patchBrightness >= colorMidpoint;
+                        if (expectedWhite != patchLooksWhite && Math.abs(patchBrightness - colorMidpoint) > 0.6f) {
                             char opposite = (char) (best ^ 0x20);
                             float[] oppTpl = set.get(opposite);
                             if (oppTpl != null) {
@@ -598,10 +519,9 @@ public class BoardScanner {
                                     double diff = patch[i] - oppTpl[i];
                                     oppDist += diff * diff;
                                 }
-                                if (oppDist < bestDist * 1.35) {
+                                if (oppDist < bestDist * 1.45) {
                                     bestDist = oppDist;
                                     best = opposite;
-                                    badColorCount--;
                                 } else {
                                     badColorCount++;
                                 }
@@ -621,19 +541,16 @@ public class BoardScanner {
                 }
             }
 
-            // Strict validation
             if (whiteKings != 1 || blackKings != 1 || whitePawns > 8 || blackPawns > 8) continue;
             if (total > 32 || total < 2) continue;
-            // Too many color mismatches = likely wrong template set
-            if (total > 4 && badColorCount > total * 0.3) continue;
+            if (total > 4 && badColorCount > total * 0.25) continue;
 
-            // Verify board is loadable as valid FEN
             String fen = boardToFen(board, 'w');
             ChessGame tempGame = new ChessGame();
             try {
                 tempGame.loadFen(fen);
             } catch (Exception e) {
-                continue; // Skip boards that aren't valid FEN positions
+                continue;
             }
 
             double avg = total == 0 ? Double.MAX_VALUE : distSum / total;
@@ -645,7 +562,6 @@ public class BoardScanner {
         return bestBoard;
     }
 
-    /** FEN dari hasil klasifikasi, giliran ditebak dari skak bila ada. */
     public static String boardToFen(char[] board, char fallbackTurn) {
         StringBuilder fen = new StringBuilder();
         for (int rank = 7; rank >= 0; rank--) {
@@ -702,10 +618,6 @@ public class BoardScanner {
         }
     }
 
-    /**
-     * Estimasi sisi papan bawah:
-     * Membandingkan luminansi 2 baris bawah (index 48..63) vs 2 baris atas (index 0..15).
-     */
     private boolean estimateBottomIsWhite(float[] sig) {
         if (calibrated && Math.abs(refBottomRowMean - refTopRowMean) > 6f) {
             return refBottomRowMean > refTopRowMean;
@@ -719,15 +631,9 @@ public class BoardScanner {
         return botSum >= topSum;
     }
 
-    /**
-     * Memproses debounce 2 frame stabil dan mencari langkah legal ChessGame
-     * yang paling cocok dengan petak yang berubah di layar.
-     * Enhanced: resync up to 4 moves deep, dynamic occupancy threshold.
-     */
     public String detectConfirmedMove(float[] currentSig, ChessGame game, boolean bottomIsWhite) {
         if (currentSig == null || currentSig.length != 128) return null;
 
-        // --- Pelacakan realtime ala klasifikasi papan ---
         boolean[] observed = occupancyOf(currentSig, bottomIsWhite);
         if (pendingOccupancy == null || !java.util.Arrays.equals(observed, pendingOccupancy)) {
             pendingOccupancy = observed;
@@ -739,9 +645,12 @@ public class BoardScanner {
         int mismatchNow = occupancyMismatch(game, observed);
         if (mismatchNow == 0) {
             stableRefSig = currentSig.clone();
+            pendingSig = null;
+            pendingStableCount = 0;
             return null;
         }
-        // Enhanced: resync up to 4 moves deep instead of 2
+
+        // Utama: resync BFS maks 4 ply berbasis kecocokan occupancy penuh (mm == 0)
         String resync = findResyncMove(game, observed, 4);
         if (resync != null) {
             stableRefSig = currentSig.clone();
@@ -750,6 +659,7 @@ public class BoardScanner {
             return resync;
         }
 
+        // Jika occupancy tidak cocok persis, hindari mengarang langkah dari diff lemah.
         if (stableRefSig == null) {
             stableRefSig = currentSig.clone();
             pendingSig = null;
@@ -758,14 +668,13 @@ public class BoardScanner {
         }
 
         float diffFromRef = meanDiff(currentSig, stableRefSig);
-        if (diffFromRef < 4.5f) {
+        if (diffFromRef < 5.5f) {
             pendingSig = null;
             pendingStableCount = 0;
             return null;
         }
 
-        // Pastikan frame benar-benar stabil 2x berturut-turut
-        if (pendingSig == null || meanDiff(currentSig, pendingSig) > 5.0f) {
+        if (pendingSig == null || meanDiff(currentSig, pendingSig) > 4.5f) {
             pendingSig = currentSig.clone();
             pendingStableCount = 1;
             return null;
@@ -775,7 +684,6 @@ public class BoardScanner {
             return null;
         }
 
-        // Hitung skor perubahan tiap petak
         float[] changeScore = new float[64];
         int changedCount = 0;
         for (int screenRow = 0; screenRow < 8; screenRow++) {
@@ -788,11 +696,11 @@ public class BoardScanner {
                 int file = bottomIsWhite ? screenCol : (7 - screenCol);
                 int rank = bottomIsWhite ? (7 - screenRow) : screenRow;
                 changeScore[rank * 8 + file] = score;
-                if (score > 16f) changedCount++;
+                if (score > 18f) changedCount++;
             }
         }
 
-        if (changedCount < 2 || changedCount > 8) {
+        if (changedCount < 2 || changedCount > 6) {
             if (changedCount > 16) {
                 stableRefSig = currentSig.clone();
                 pendingSig = null;
@@ -801,7 +709,6 @@ public class BoardScanner {
             return null;
         }
 
-        // Cari langkah legal dengan kecocokan tertinggi
         List<ChessGame.Move> legal = game.generateLegalMoves();
         ChessGame.Move bestMove = null;
         float bestScore = Float.NEGATIVE_INFINITY;
@@ -824,7 +731,7 @@ public class BoardScanner {
             if (insideCnt == 0) continue;
             float insideAvg = insideSum / insideCnt;
             float outsideAvg = outsideCnt > 0 ? outsideSum / outsideCnt : 0f;
-            float metric = insideAvg - outsideAvg * 1.35f;
+            float metric = insideAvg - outsideAvg * 1.5f;
             if (metric > bestScore) {
                 bestScore = metric;
                 bestMove = m;
@@ -835,29 +742,29 @@ public class BoardScanner {
         pendingSig = null;
         pendingStableCount = 0;
 
-        if (bestMove != null && bestScore > 12f) {
-            return bestMove.toUci();
+        if (bestMove != null && bestScore > 16f) {
+            // Validasi akhir: langkah kandidat tidak boleh memperburuk mismatch occupancy
+            ChessGame sim = game.copy();
+            if (sim.applyMove(bestMove, false) && occupancyMismatch(sim, observed) <= 1) {
+                return bestMove.toUci();
+            }
         }
         return null;
     }
 
-    /** Petak terisi jika deviasi luminansi tinggi, indeks rank*8+file. */
     private static boolean[] occupancyOf(float[] sig, boolean bottomIsWhite) {
         boolean[] occ = new boolean[64];
-        float threshold = 20f;
-
         for (int screenRow = 0; screenRow < 8; screenRow++) {
             for (int screenCol = 0; screenCol < 8; screenCol++) {
                 int sIdx = screenRow * 8 + screenCol;
                 int file = bottomIsWhite ? screenCol : (7 - screenCol);
                 int rank = bottomIsWhite ? (7 - screenRow) : screenRow;
-                occ[rank * 8 + file] = sig[64 + sIdx] > threshold;
+                occ[rank * 8 + file] = sig[64 + sIdx] > OCCUPANCY_STD_THRESHOLD;
             }
         }
         return occ;
     }
 
-    /** True jika pola terisi/kosong di layar sama persis dengan posisi panel. */
     public boolean matchesGame(float[] sig, ChessGame game, boolean bottomIsWhite) {
         return occupancyMismatch(game, occupancyOf(sig, bottomIsWhite)) == 0;
     }
@@ -873,20 +780,9 @@ public class BoardScanner {
         return mismatch;
     }
 
-    /**
-     * Cari langkah legal pertama yang membuat pola terisi panel sama
-     * dengan papan asli. Enhanced: search up to maxDepth plies deep.
-     */
     private static String findResyncMove(ChessGame game, boolean[] observed, int maxDepth) {
-        // BFS sampai maxDepth ply, tapi yang dikembalikan selalu langkah
-        // PERTAMA dari jalur yang cocok (langkah berikutnya yang harus
-        // dimainkan panel), bukan langkah terakhir di jalur itu.
-        // Jumlah node dibatasi agar tidak membekukan scan di HP.
         final int maxNodes = 6000;
         int nodes = 0;
-        int bestMismatch = Integer.MAX_VALUE;
-        int bestDepth = Integer.MAX_VALUE;
-        String bestMove = null;
         java.util.Queue<Object[]> queue = new java.util.LinkedList<>();
         queue.add(new Object[]{game, null, 0});
         while (!queue.isEmpty() && nodes < maxNodes) {
@@ -900,22 +796,15 @@ public class BoardScanner {
                 ChessGame after1 = current.copy();
                 if (!after1.applyMove(m1, false)) continue;
                 String first = firstMove != null ? firstMove : m1.toUci();
-                int mm1 = occupancyMismatch(after1, observed);
-                if (mm1 == 0) return first;
-                if (mm1 < bestMismatch || (mm1 == bestMismatch && depth + 1 < bestDepth)) {
-                    bestMismatch = mm1;
-                    bestDepth = depth + 1;
-                    bestMove = first;
+                if (occupancyMismatch(after1, observed) == 0) {
+                    return first;
                 }
                 if (depth + 1 < maxDepth) {
                     queue.add(new Object[]{after1, first, depth + 1});
                 }
             }
         }
-        // Toleransi 1 petak salah baca, hanya untuk jalur 1 langkah.
-        // Jalur lebih dalam harus cocok persis, kalau tidak gampang
-        // mengarang langkah yang tidak pernah dimainkan.
-        return (bestMismatch <= 1 && bestDepth == 1) ? bestMove : null;
+        return null;
     }
 
     private static float meanDiff(float[] a, float[] b) {
