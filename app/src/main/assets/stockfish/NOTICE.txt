@@ -1,0 +1,4 @@
+Stockfish 19 (tag sf_19, rilis 5 September 2026)
+Binary resmi: stockfish-android-arm64-universal.tar.gz
+SHA-256 tarball: ebb24051aa4a222b4daaf049b882ecf1163d370c128fe02316602643f4d5e426
+Sumber dan lisensi GPL-3.0: https://github.com/official-stockfish/Stockfish/releases/tag/sf_19
