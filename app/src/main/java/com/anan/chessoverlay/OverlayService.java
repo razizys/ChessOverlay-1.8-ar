@@ -383,7 +383,7 @@ public class OverlayService extends Service {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = Ui.makeText(this, "Chess Overlay 2.9", Ui.TEXT_PRIMARY, 12.5f, true);
+        TextView title = Ui.makeText(this, "Chess Overlay 3.0", Ui.TEXT_PRIMARY, 12.5f, true);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         header.addView(title, titleLp);
 
@@ -534,6 +534,13 @@ public class OverlayService extends Service {
             statusTextView.setText("Giliran: " + (game.getSideToMove() == 'w' ? "Putih" : "Hitam"));
             analyzeCurrentPosition();
         });
+
+        Button btnRefresh = Ui.makeButton(this, "Refresh Sync (Baca Ulang Papan)", Ui.ACCENT_GREEN, Color.WHITE, 10.5f);
+        LinearLayout.LayoutParams refLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        refLp.setMargins(Ui.dp(this, 2), Ui.dp(this, 6), Ui.dp(this, 2), 0);
+        root.addView(btnRefresh, refLp);
+        btnRefresh.setOnClickListener(v -> refreshSync());
 
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
@@ -806,6 +813,57 @@ public class OverlayService extends Service {
         }
     }
 
+    /**
+     * Refresh sinkronisasi manual: sembunyikan panel, baca ulang seluruh
+     * papan asli (jenis+warna bidak), lalu paksa posisi panel sama persis
+     * dengan papan asli. Untuk memulihkan panel yang sudah tidak sesuai.
+     */
+    private void refreshSync() {
+        if (!scanRunning) {
+            statusTextView.setText("Aktifkan Scan Live dulu dari aplikasi.");
+            return;
+        }
+        setMode(OverlayMode.AR_PLAYING);
+        Toast.makeText(this, "Membaca ulang papan...", Toast.LENGTH_SHORT).show();
+        mainHandler.postDelayed(() -> {
+            Bitmap snap = acquireSingleBitmap();
+            BoardScanner.DetectionResult res = snap == null ? null
+                    : scanner.scanFrame(snap, screenW, screenH);
+            if (snap != null) snap.recycle();
+            if (res == null) {
+                statusTextView.setText("Refresh gagal: papan belum terdeteksi.");
+                setMode(OverlayMode.PANEL_CONFIG);
+                return;
+            }
+            scanner.calibrateStartPosition(res);
+            lastCorners = res.screenCorners;
+            panelBoardView.setFlipped(!res.bottomIsWhite);
+            arHintView.updateBoardCorners(lastCorners);
+            char[] classified = scanner.classifyBoard(res.cellSignature, res.cellPatches, res.bottomIsWhite);
+            if (classified == null) {
+                statusTextView.setText("Refresh gagal: bidak belum dikenali (template belum lengkap). "
+                        + "Mulai Scan Live dari posisi awal sekali agar template dipelajari.");
+                setMode(OverlayMode.PANEL_CONFIG);
+                return;
+            }
+            try {
+                game.loadFen(BoardScanner.boardToFen(classified, game.getSideToMove()));
+            } catch (Exception e) {
+                statusTextView.setText("Refresh gagal: posisi hasil bacaan tidak valid.");
+                setMode(OverlayMode.PANEL_CONFIG);
+                return;
+            }
+            scanner.resetTracking();
+            pendingClassifiedFen = null;
+            classifiedStableCount = 0;
+            lastAnalyzedFen = "";
+            panelBoardView.invalidate();
+            statusTextView.setText("Sinkron ulang selesai. " + game.statusSummary());
+            Toast.makeText(this, "Sinkron ulang selesai", Toast.LENGTH_SHORT).show();
+            analyzeCurrentPosition();
+        }, 900);
+    }
+
     private void lockBoardNow() {
         if (!scanRunning) {
             autoLockPending = false;
@@ -823,6 +881,22 @@ public class OverlayService extends Service {
             if (snap != null) snap.recycle();
             if (res != null) {
                 scanner.calibrateStartPosition(res);
+                // Sinkron otomatis saat mengunci: kalau posisi panel beda
+                // dengan papan asli, adopsi hasil bacaan jenis bidak.
+                char[] locked = scanner.classifyBoard(res.cellSignature, res.cellPatches, res.bottomIsWhite);
+                if (locked != null) {
+                    String fen = BoardScanner.boardToFen(locked, game.getSideToMove());
+                    if (!fen.substring(0, fen.indexOf(' '))
+                            .equals(game.toFen().substring(0, game.toFen().indexOf(' ')))) {
+                        try {
+                            game.loadFen(fen);
+                            scanner.resetTracking();
+                            lastAnalyzedFen = "";
+                            panelBoardView.invalidate();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
                 stableDetectCount = 0;
                 lastCorners = res.screenCorners;
                 panelBoardView.setFlipped(!res.bottomIsWhite);
