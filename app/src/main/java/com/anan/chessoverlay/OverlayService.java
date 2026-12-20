@@ -98,6 +98,12 @@ public class OverlayService extends Service {
     private TextView sizeLabelView;
 
     private final ChessGame game = new ChessGame();
+    // Kode inti dari Anan: cermin papan + advisor (fallback) + renderer pill/PV.
+    // ChessGame tetap sumber kebenaran legalitas; BoardState disinkronkan dari FEN-nya.
+    private final BoardState boardState = new BoardState();
+    private final ChessEngineAdvisor advisor = new ChessEngineAdvisor();
+    private OverlayRendererView rendererView;
+    private ChessEngineAdvisor.Advice lastAdvice;
     private final BoardScanner scanner = new BoardScanner();
     private EngineClient engine;
 
@@ -175,8 +181,22 @@ public class OverlayService extends Service {
             }
 
             @Override
+            public void onAdvice(String bestUci, String ponderUci,
+                                 java.util.List<String> pvLine, String evalText) {
+                lastAdvice = ChessEngineAdvisor.fromEngine(bestUci, ponderUci, evalText, pvLine);
+                refreshRenderer();
+            }
+
+            @Override
             public void onError(String message) {
                 if (statusTextView != null) statusTextView.setText(message);
+                // Fallback aman tanpa binary: evaluasi material ChessEngineAdvisor.
+                syncBoardState();
+                lastAdvice = advisor.evaluate(boardState);
+                if (lastAdvice != null && panelBoardView != null) {
+                    panelBoardView.setBestMove(lastAdvice.bestUci);
+                }
+                refreshRenderer();
             }
         });
     }
@@ -448,6 +468,54 @@ public class OverlayService extends Service {
             analyzeCurrentPosition();
         });
 
+        // Pill saran + strip PV (OverlayRendererView mode hint-only, tidak menutupi papan)
+        rendererView = new OverlayRendererView(this);
+        rendererView.setHintOnly(true);
+        LinearLayout.LayoutParams rendererLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 58));
+        rendererLp.setMargins(0, Ui.dp(this, 6), 0, 0);
+        root.addView(rendererView, rendererLp);
+
+        // Controls row Sync Best + Turn (dari overlay_chess_controls.xml)
+        LinearLayout rowSync = new LinearLayout(this);
+        rowSync.setOrientation(LinearLayout.HORIZONTAL);
+        rowSync.setPadding(0, Ui.dp(this, 6), 0, 0);
+        Button btnApplyBest = Ui.makeButton(this, "Sync Best", Ui.BG_CARD, Ui.TEXT_PRIMARY, 10.5f);
+        Button btnSwapTurn = Ui.makeButton(this, "Turn", Ui.BG_CARD, Ui.TEXT_PRIMARY, 10.5f);
+        LinearLayout.LayoutParams syncLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f);
+        syncLp.setMargins(Ui.dp(this, 2), 0, Ui.dp(this, 2), 0);
+        rowSync.addView(btnApplyBest, syncLp);
+        LinearLayout.LayoutParams turnLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        turnLp.setMargins(Ui.dp(this, 2), 0, Ui.dp(this, 2), 0);
+        rowSync.addView(btnSwapTurn, turnLp);
+        root.addView(rowSync);
+
+        btnApplyBest.setOnClickListener(v -> {
+            if (scanRunning) {
+                // Saat scan aktif posisi mengikuti papan asli otomatis;
+                // menerapkan best di sini justru membuat sinkronisasi meleset.
+                statusTextView.setText("Scan aktif: posisi tersinkron otomatis, main saja di papan.");
+                return;
+            }
+            String best = lastAdvice != null ? lastAdvice.bestUci : lastBestMove;
+            if (best != null && !best.isEmpty() && game.makeMoveUci(best)) {
+                scanner.resetTracking();
+                lastBestMove = "";
+                panelBoardView.setBestMove("");
+                panelBoardView.invalidate();
+                analyzeCurrentPosition();
+            }
+        });
+        btnSwapTurn.setOnClickListener(v -> {
+            game.setSideToMove(game.getSideToMove() == 'w' ? 'b' : 'w');
+            scanner.resetTracking();
+            lastBestMove = "";
+            panelBoardView.setBestMove("");
+            if (arHintView != null) arHintView.clearHint();
+            statusTextView.setText("Giliran: " + (game.getSideToMove() == 'w' ? "Putih" : "Hitam"));
+            analyzeCurrentPosition();
+        });
+
         // Controls row 2: AR mode + calibrate
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
@@ -681,7 +749,37 @@ public class OverlayService extends Service {
         }
     }
 
+    /** Sinkronkan BoardState (cermin) dari posisi ChessGame saat ini. */
+    private void syncBoardState() {
+        boardState.loadFen(game.toFen());
+        if (panelBoardView != null) {
+            boardState.setBoardFlipped(panelBoardView.isFlipped());
+        }
+    }
+
+    private void refreshRenderer() {
+        syncBoardState();
+        if (rendererView != null) {
+            rendererView.updateState(boardState, lastAdvice);
+        }
+    }
+
+    /**
+     * Dipanggil modul deteksi frame saat langkah pemain/lawan terdeteksi.
+     * Mengembalikan true jika langkah legal dan posisi sudah maju.
+     */
+    public boolean onDetectedMove(String uciMove) {
+        if (uciMove != null && game.makeMoveUci(uciMove)) {
+            if (panelBoardView != null) panelBoardView.invalidate();
+            analyzeCurrentPosition();
+            return true;
+        }
+        return false;
+    }
+
     private void analyzeCurrentPosition() {
+        syncBoardState();
+        refreshRenderer();
         if (engine != null) {
             engine.analyzeFen(game.toFen(), game.getSideToMove(), ENGINE_DEPTH);
         }

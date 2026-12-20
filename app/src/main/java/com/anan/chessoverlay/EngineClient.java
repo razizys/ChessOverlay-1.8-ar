@@ -24,12 +24,15 @@ public class EngineClient {
         void onEval(String evalText, String bestMoveUci, int depth);
         void onBestMove(String bestMoveUci);
         void onError(String message);
+        /** best + ponder + PV penuh dari Stockfish, untuk pill/strip PV. */
+        default void onAdvice(String bestUci, String ponderUci,
+                              java.util.List<String> pvLine, String evalText) {}
     }
 
     private static final Pattern DEPTH_PAT = Pattern.compile("\\bdepth (\\d+)");
     private static final Pattern CP_PAT = Pattern.compile("\\bscore cp (-?\\d+)");
     private static final Pattern MATE_PAT = Pattern.compile("\\bscore mate (-?\\d+)");
-    private static final Pattern PV_PAT = Pattern.compile("\\bpv ([a-h][1-8][a-h][1-8][qrbn]?)");
+    private static final Pattern PV_PAT = Pattern.compile("\\bpv ((?:[a-h][1-8][a-h][1-8][qrbn]?\\s*)+)");
 
     private final Context context;
     private final Listener listener;
@@ -43,6 +46,8 @@ public class EngineClient {
     private volatile char currentSideToMove = 'w';
     private volatile String activeFen = "";
     private volatile String lastPvMove = "";
+    private volatile java.util.List<String> lastPvLine = java.util.Collections.emptyList();
+    private volatile String lastEvalText = "";
     private volatile int activeEpoch = 0;
 
     public EngineClient(Context context, Listener listener) {
@@ -95,6 +100,7 @@ public class EngineClient {
         activeFen = fen;
         currentSideToMove = sideToMove;
         lastPvMove = "";
+        lastPvLine = java.util.Collections.emptyList();
         sendRaw("stop");
         sendRaw("position fen " + fen);
         sendRaw("go depth " + Math.max(8, Math.min(24, depth)));
@@ -144,12 +150,14 @@ public class EngineClient {
                     mainHandler.post(listener::onReady);
                 } else if (line.startsWith("info ") && line.contains(" score ")) {
                     int depth = parseDepth(line);
-                    String pv = parsePvMove(line);
-                    if (!pv.isEmpty()) {
-                        lastPvMove = pv;
+                    java.util.List<String> pvLine = parsePvLine(line);
+                    if (!pvLine.isEmpty()) {
+                        lastPvLine = pvLine;
+                        lastPvMove = pvLine.get(0);
                     }
                     String formatted = formatEval(line, currentSideToMove);
                     if (!formatted.isEmpty()) {
+                        lastEvalText = formatted;
                         final String evalOut = formatted;
                         final String mvOut = lastPvMove;
                         final int dOut = depth;
@@ -164,10 +172,21 @@ public class EngineClient {
                     String[] parts = line.split("\\s+");
                     if (parts.length >= 2 && !parts[1].equals("(none)")) {
                         final String bm = parts[1];
+                        String ponder = "";
+                        for (int i = 2; i + 1 < parts.length; i++) {
+                            if ("ponder".equals(parts[i])) ponder = parts[i + 1];
+                        }
+                        if (ponder.isEmpty() && lastPvLine.size() > 1) {
+                            ponder = lastPvLine.get(1);
+                        }
+                        final String ponderOut = ponder;
+                        final java.util.List<String> pvOut = lastPvLine;
+                        final String evalOut = lastEvalText;
                         final int epochSnap = activeEpoch;
                         mainHandler.post(() -> {
                             if (epochSnap == activeEpoch) {
                                 listener.onBestMove(bm);
+                                listener.onAdvice(bm, ponderOut, pvOut, evalOut);
                             }
                         });
                     }
@@ -192,9 +211,10 @@ public class EngineClient {
         return 0;
     }
 
-    private static String parsePvMove(String infoLine) {
+    private static java.util.List<String> parsePvLine(String infoLine) {
         Matcher m = PV_PAT.matcher(infoLine);
-        return m.find() ? m.group(1) : "";
+        if (!m.find()) return java.util.Collections.emptyList();
+        return java.util.Arrays.asList(m.group(1).trim().split("\\s+"));
     }
 
     /**
