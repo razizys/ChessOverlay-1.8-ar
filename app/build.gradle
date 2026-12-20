@@ -48,10 +48,55 @@ dependencies {
 }
 
 // Cegah APK stub: EngineClient mengeksekusi libstockfish.so dari
-// nativeLibraryDir, tetapi binary itu di-gitignore dan diunduh oleh CI.
-// Tanpa pemeriksaan ini assembleDebug tetap "sukses" menghasilkan APK
-// ~67 KB tanpa Stockfish, yang baru gagal saat runtime.
+// nativeLibraryDir, tetapi binary itu di-gitignore. Tanpa unduhan ini
+// assembleDebug tetap "sukses" menghasilkan APK ~67 KB tanpa Stockfish,
+// yang baru gagal saat runtime. Unduhan dilakukan di Gradle (bukan hanya
+// di workflow) agar build dari mana pun menghasilkan APK full.
+tasks.register('downloadStockfish') {
+    doLast {
+        def dest = file('src/main/jniLibs/arm64-v8a/libstockfish.so')
+        if (dest.isFile() && dest.length() > 0L) {
+            logger.lifecycle("Stockfish sudah ada: ${dest} (${dest.length()} bytes)")
+            return
+        }
+        dest.parentFile.mkdirs()
+        def tmp = File.createTempFile('stockfish-sf19', '.tar.gz')
+        try {
+            logger.lifecycle('Mengunduh Stockfish 19 (sf_19, arm64)...')
+            new URL('https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-android-arm64-universal.tar.gz')
+                .withInputStream { input -> tmp.withOutputStream { out -> out << input } }
+
+            def digest = java.security.MessageDigest.getInstance('SHA-256')
+            tmp.withInputStream { input ->
+                byte[] buffer = new byte[8192]
+                int read
+                while ((read = input.read(buffer)) != -1) {
+                    digest.update(buffer, 0, read)
+                }
+            }
+            def sha256 = digest.digest().encodeHex().toString()
+            def expected = 'ebb24051aa4a222b4daaf049b882ecf1163d370c128fe02316602643f4d5e426'
+            if (sha256 != expected) {
+                throw new GradleException("SHA-256 Stockfish tidak cocok: ${sha256} != ${expected}")
+            }
+
+            def process = ['tar', '-xzf', tmp.absolutePath, '-O',
+                           'stockfish/stockfish-android-arm64-universal'].execute()
+            dest.withOutputStream { out -> out << process.inputStream }
+            process.waitFor()
+            if (process.exitValue() != 0 || !dest.isFile() || dest.length() == 0L) {
+                throw new GradleException('Gagal mengekstrak libstockfish.so dari arsip Stockfish sf_19.')
+            }
+            dest.setExecutable(true)
+            logger.lifecycle("Stockfish terunduh: ${dest} (${dest.length()} bytes)")
+        } finally {
+            tmp.delete()
+        }
+    }
+}
+
 tasks.register('verifyStockfish') {
+    dependsOn tasks.named('downloadStockfish')
     doLast {
         def stockfish = file('src/main/jniLibs/arm64-v8a/libstockfish.so')
         if (!stockfish.isFile() || stockfish.length() == 0L) {
